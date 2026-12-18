@@ -12,7 +12,7 @@ Design: `docs/design.md`. Each milestone lands on `main` by fast-forward from a 
   - `goal.rs`: `Goal` enum and `Target { white: Chromaticity, luminance: f64, tone: ToneCurve, gamut: Gamut }`; the one table of defaults.
   - `matching.rs`: `fn shared_target(goal: &Target, displays: &[DisplayCapability]) -> SharedTarget`.
   - `ddc.rs`: `trait MonitorControl { fn get(&mut self, Vcp) -> Result<u16>; fn set(&mut self, Vcp, u16) -> Result<()>; }`,
-    `Snapshot` (capture, serialize, `restore` writing the preset last), `fn enter_adjustable_preset`.
+    `Snapshot` (capture also selects the user preset used for adjustment; `restore` writes the original preset last).
   - `adjust.rs`: white-point and luminance adjustment loop over `MonitorControl` + `trait Meter { fn read(&mut self) -> Result<Xyz>; }`.
   - `argyll/`: transcript parsing (`spotread` results, `dispread` progress), `-dweb` patch poller protocol, command builders.
   - `store.rs`: per-display data under `$XDG_DATA_HOME/meridian/<edid-id>/`.

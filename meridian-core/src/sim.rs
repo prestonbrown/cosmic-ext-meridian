@@ -32,6 +32,8 @@ pub struct SimMonitor {
     pub noise: f64,
     noise_state: u64,
     pub readings: usize,
+    /// The next write of this feature fails once.
+    pub fail_next_write: Option<Vcp>,
 }
 
 /// Everything restore must put back, for comparing before and after.
@@ -76,6 +78,7 @@ impl SimMonitor {
             noise: 0.0,
             noise_state: 0x2545_F491_4F6C_DD1D,
             readings: 0,
+            fail_next_write: None,
         }
     }
 
@@ -177,6 +180,10 @@ impl MonitorControl for SimControl {
 
     fn set(&mut self, vcp: Vcp, value: u16) -> Result<(), DdcError> {
         let mut m = self.0.borrow_mut();
+        if m.fail_next_write == Some(vcp) {
+            m.fail_next_write = None;
+            return Err(DdcError::Io(format!("simulated failure writing 0x{:02X}", vcp.code())));
+        }
         let channel = match vcp {
             Vcp::Brightness => {
                 m.brightness = value.min(100);

@@ -47,6 +47,8 @@ pub enum DdcError {
     Io(String),
     #[error("monitor does not support VCP 0x{0:02X}")]
     Unsupported(u8),
+    #[error("preset 0x{0:02X} is not a user preset")]
+    NotUserPreset(u16),
 }
 
 pub trait MonitorControl {
@@ -90,50 +92,58 @@ pub struct UserSlot {
     pub gains: [u16; 3],
 }
 
-/// Everything needed to put a monitor back as it was. Saved to disk before the first write
-/// so a crash can be recovered on the next launch.
+/// Everything needed to put a monitor back as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub original: PanelState,
     /// The user preset used for adjustment, with the gains it held before.
-    pub user_slot: Option<UserSlot>,
+    pub user_slot: UserSlot,
 }
 
 impl Snapshot {
-    pub fn capture(ctrl: &mut impl MonitorControl) -> Result<Self, DdcError> {
-        Ok(Self {
-            original: PanelState::read(ctrl)?,
-            user_slot: None,
-        })
-    }
-
-    /// Selects a preset whose gains can be written: the current one if it is a user preset,
-    /// otherwise `preferred`. Records that preset's gains before anything changes them.
-    pub fn enter_adjustable(&mut self, ctrl: &mut impl MonitorControl, preferred: u16) -> Result<(), DdcError> {
-        let preset = if is_user_preset(self.original.preset) {
-            self.original.preset
+    /// Records the monitor's settings and selects a preset whose gains can be written: the
+    /// current one if it is a user preset, otherwise `preferred`, whose stored gains are
+    /// recorded too. The only write is that preset switch; save the snapshot to disk before
+    /// writing gains, so a crash can be recovered on the next launch.
+    pub fn capture(ctrl: &mut impl MonitorControl, preferred: u16) -> Result<Self, DdcError> {
+        if !is_user_preset(preferred) {
+            return Err(DdcError::NotUserPreset(preferred));
+        }
+        let original = PanelState::read(ctrl)?;
+        let preset = if is_user_preset(original.preset) {
+            original.preset
         } else {
             preferred
         };
-        ctrl.set(Vcp::Preset, preset)?;
-        self.user_slot = Some(UserSlot {
-            preset,
-            gains: ctrl.gains()?,
-        });
-        Ok(())
+        if preset != original.preset {
+            ctrl.set(Vcp::Preset, preset)?;
+        }
+        let gains = ctrl.gains()?;
+        Ok(Self {
+            original,
+            user_slot: UserSlot { preset, gains },
+        })
     }
 
     /// Puts the user preset's gains back, then the original preset, then brightness and
-    /// contrast.
+    /// contrast. Every write is attempted even after one fails; the first error is returned,
+    /// and running restore again is safe.
     pub fn restore(&self, ctrl: &mut impl MonitorControl) -> Result<(), DdcError> {
-        if let Some(slot) = self.user_slot {
-            ctrl.set(Vcp::Preset, slot.preset)?;
-            ctrl.set_gains(slot.gains)?;
+        let slot = self.user_slot;
+        let mut first_error = None;
+        let mut attempt = |r: Result<(), DdcError>| {
+            if let Err(e) = r {
+                first_error.get_or_insert(e);
+            }
+        };
+        attempt(ctrl.set(Vcp::Preset, slot.preset));
+        for (vcp, value) in GAINS.into_iter().zip(slot.gains) {
+            attempt(ctrl.set(vcp, value));
         }
-        ctrl.set(Vcp::Preset, self.original.preset)?;
-        ctrl.set(Vcp::Brightness, self.original.brightness)?;
-        ctrl.set(Vcp::Contrast, self.original.contrast)?;
-        Ok(())
+        attempt(ctrl.set(Vcp::Preset, self.original.preset));
+        attempt(ctrl.set(Vcp::Brightness, self.original.brightness));
+        attempt(ctrl.set(Vcp::Contrast, self.original.contrast));
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -146,14 +156,17 @@ mod tests {
     const USER1: u16 = 0x0B;
     const USER2: u16 = 0x0C;
 
-    /// Adjusts a monitor the way a calibration run does, then restores it.
-    fn adjust_and_restore(panel: &SimPanel, preferred: u16) -> Snapshot {
-        let mut ctrl = panel.control();
-        let mut snap = Snapshot::capture(&mut ctrl).unwrap();
-        snap.enter_adjustable(&mut ctrl, preferred).unwrap();
+    /// Writes what a calibration run writes.
+    fn adjust(ctrl: &mut impl MonitorControl) {
         ctrl.set_gains([91, 97, 100]).unwrap();
         ctrl.set(Vcp::Brightness, 40).unwrap();
         ctrl.set(Vcp::Contrast, 60).unwrap();
+    }
+
+    fn adjust_and_restore(panel: &SimPanel, preferred: u16) -> Snapshot {
+        let mut ctrl = panel.control();
+        let snap = Snapshot::capture(&mut ctrl, preferred).unwrap();
+        adjust(&mut ctrl);
         snap.restore(&mut ctrl).unwrap();
         snap
     }
@@ -162,6 +175,7 @@ mod tests {
     fn restore_from_fixed_preset_leaves_every_preset_as_found() {
         let panel = SimPanel::u4025qw();
         panel.with(|p| p.user_gains.insert(USER1, [96, 100, 98]));
+        panel.with(|p| p.user_gains.insert(USER2, [90, 95, 99]));
         let before = panel.with(|p| p.state());
         adjust_and_restore(&panel, USER1);
         assert_eq!(panel.with(|p| p.state()), before);
@@ -177,30 +191,58 @@ mod tests {
         });
         let before = panel.with(|p| p.state());
         let snap = adjust_and_restore(&panel, USER1);
+        assert_eq!(snap.user_slot.preset, USER2, "should not leave the user's own preset");
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn fixed_preset_is_refused_as_the_adjustment_preset() {
+        let panel = SimPanel::u4025qw();
+        let before = panel.with(|p| p.state());
+        let err = Snapshot::capture(&mut panel.control(), P6500K).unwrap_err();
+        assert_eq!(err, DdcError::NotUserPreset(P6500K));
+        assert_eq!(panel.with(|p| p.state()), before, "nothing may be written");
+    }
+
+    #[test]
+    fn snapshot_saved_before_gain_writes_recovers_after_a_crash() {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| p.user_gains.insert(USER1, [96, 100, 98]));
+        let before = panel.with(|p| p.state());
+        let saved = serde_json::to_string(&Snapshot::capture(&mut panel.control(), USER1).unwrap()).unwrap();
+        adjust(&mut panel.control());
+        // The process dies here; the next launch finds the saved snapshot.
+        let recovered: Snapshot = serde_json::from_str(&saved).unwrap();
+        recovered.restore(&mut panel.control()).unwrap();
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn a_failed_write_does_not_stop_the_rest_of_restore() {
+        let panel = SimPanel::u4025qw();
+        let before = panel.with(|p| p.state());
+        let mut ctrl = panel.control();
+        let snap = Snapshot::capture(&mut ctrl, USER1).unwrap();
+        adjust(&mut ctrl);
+        panel.with(|p| p.fail_next_write = Some(Vcp::GainGreen));
+        assert!(snap.restore(&mut ctrl).is_err());
+        let after = panel.with(|p| p.state());
         assert_eq!(
-            snap.user_slot.map(|s| s.preset),
-            Some(USER2),
-            "should not leave the user's own preset"
+            (after.preset, after.brightness, after.contrast),
+            (before.preset, before.brightness, before.contrast)
         );
+        snap.restore(&mut ctrl).unwrap();
         assert_eq!(panel.with(|p| p.state()), before);
     }
 
     #[test]
     fn writing_gains_on_a_fixed_preset_is_what_the_simulator_punishes() {
-        // Guards the simulator: without enter_adjustable, gain writes leak into User 2.
+        // Guards the simulator: without a user preset selected, gain writes leak into User 2.
         let panel = SimPanel::u4025qw();
         let before = panel.with(|p| p.state());
         let mut ctrl = panel.control();
         ctrl.set(Vcp::GainRed, 90).unwrap();
         ctrl.set(Vcp::Preset, P6500K).unwrap();
         assert_ne!(panel.with(|p| p.state()), before);
-    }
-
-    #[test]
-    fn snapshot_survives_a_round_trip_to_disk_format() {
-        let panel = SimPanel::u4025qw();
-        let snap = adjust_and_restore(&panel, USER1);
-        let json = serde_json::to_string(&snap).unwrap();
-        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
     }
 }

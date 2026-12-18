@@ -1,0 +1,386 @@
+//! Bringing a monitor to a target white point and luminance with its own controls.
+//!
+//! White point: measure the response of each gain once (a 3×3 sensitivity matrix), then
+//! solve for the gains that give the target chromaticity with the highest gain at its
+//! maximum, so no brightness is given up. The panel's response is not quite linear, so
+//! the solve repeats from each new reading until the white is within tolerance.
+//!
+//! Luminance: bisection on the brightness control, which is monotonic.
+
+use thiserror::Error;
+
+use crate::color::{Chromaticity, Xyz};
+use crate::ddc::{DdcError, MonitorControl, Vcp};
+
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum MeterError {
+    #[error("meter failed: {0}")]
+    Failed(String),
+}
+
+pub trait Meter {
+    /// One reading of whatever the meter is placed on.
+    fn read(&mut self) -> Result<Xyz, MeterError>;
+}
+
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum AdjustError {
+    #[error(transparent)]
+    Ddc(#[from] DdcError),
+    #[error(transparent)]
+    Meter(#[from] MeterError),
+    #[error("the gains have no measurable effect on the white point")]
+    NoResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhiteConfig {
+    /// Done when the white is this close to the target in u'v'.
+    pub tolerance_uv: f64,
+    pub max_iterations: usize,
+    /// How far each gain is moved to measure its effect.
+    pub probe_step: u16,
+    pub max_gain: u16,
+}
+
+impl Default for WhiteConfig {
+    fn default() -> Self {
+        Self {
+            tolerance_uv: 0.002,
+            max_iterations: 6,
+            probe_step: 10,
+            max_gain: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WhiteOutcome {
+    /// Within tolerance.
+    Converged,
+    /// Not within tolerance; the closest gains found are set.
+    BestEffort,
+    /// The target needs a negative gain on some channel. The starting gains are set again.
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhiteResult {
+    pub outcome: WhiteOutcome,
+    pub gains: [u16; 3],
+    pub measured: Xyz,
+    pub delta_uv: f64,
+}
+
+type Mat3 = [[f64; 3]; 3];
+
+fn invert(m: Mat3) -> Option<Mat3> {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let mut inv = [[0.0; 3]; 3];
+    for (r, row) in inv.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            let (r1, r2) = ((c + 1) % 3, (c + 2) % 3);
+            let (c1, c2) = ((r + 1) % 3, (r + 2) % 3);
+            *cell = (m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]) / det;
+        }
+    }
+    Some(inv)
+}
+
+fn mul(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
+}
+
+fn vec(xyz: Xyz) -> [f64; 3] {
+    [xyz.x, xyz.y, xyz.z]
+}
+
+/// Moves the monitor's gains until its white is at `target`. The monitor must already be in
+/// a preset whose gains can be written (see [`crate::ddc::Snapshot::enter_adjustable`]),
+/// with the meter on a full white patch.
+pub fn adjust_white(
+    ctrl: &mut impl MonitorControl,
+    meter: &mut impl Meter,
+    target: Chromaticity,
+    cfg: WhiteConfig,
+) -> Result<WhiteResult, AdjustError> {
+    let start = ctrl.gains()?;
+    let start_xyz = meter.read()?;
+
+    // Sensitivity of XYZ to each gain, column per channel.
+    let mut jac = [[0.0; 3]; 3];
+    for ch in 0..3 {
+        let mut probe = start;
+        let step = cfg.probe_step.min(cfg.max_gain);
+        probe[ch] = if start[ch] >= step {
+            start[ch] - step
+        } else {
+            start[ch] + step
+        };
+        ctrl.set_gains(probe)?;
+        let xyz = vec(meter.read()?);
+        let dg = f64::from(probe[ch]) - f64::from(start[ch]);
+        let base = vec(start_xyz);
+        for row in 0..3 {
+            jac[row][ch] = (xyz[row] - base[row]) / dg;
+        }
+    }
+    ctrl.set_gains(start)?;
+    let inv = invert(jac).ok_or(AdjustError::NoResponse)?;
+    let unit = vec(target.at_luminance(1.0));
+    let b = mul(&inv, unit);
+
+    let mut gains = start;
+    let mut xyz = start_xyz;
+    let mut best = (start, start_xyz, start_xyz.chromaticity().delta_uv(target));
+    for _ in 0..cfg.max_iterations {
+        // Linear model around the latest reading: XYZ(g) = xyz + J (g - gains).
+        // Gains giving k·target: g = a + k·b with a = gains - J⁻¹ xyz.
+        let jx = mul(&inv, vec(xyz));
+        let a = [0, 1, 2].map(|i| f64::from(gains[i]) - jx[i]);
+        let k = (0..3)
+            .filter(|&i| b[i] > 0.0)
+            .map(|i| (f64::from(cfg.max_gain) - a[i]) / b[i])
+            .fold(f64::INFINITY, f64::min);
+        let solved = [0, 1, 2].map(|i| a[i] + k * b[i]);
+        if !k.is_finite() || solved.iter().any(|&g| g < 0.0) {
+            ctrl.set_gains(start)?;
+            return Ok(WhiteResult {
+                outcome: WhiteOutcome::Unreachable,
+                gains: start,
+                measured: start_xyz,
+                delta_uv: start_xyz.chromaticity().delta_uv(target),
+            });
+        }
+        let next = solved.map(|g| g.round().clamp(0.0, f64::from(cfg.max_gain)) as u16);
+        if next == gains {
+            break;
+        }
+        ctrl.set_gains(next)?;
+        gains = next;
+        xyz = meter.read()?;
+        let d = xyz.chromaticity().delta_uv(target);
+        if d < best.2 {
+            best = (gains, xyz, d);
+        }
+        if d <= cfg.tolerance_uv {
+            return Ok(WhiteResult {
+                outcome: WhiteOutcome::Converged,
+                gains,
+                measured: xyz,
+                delta_uv: d,
+            });
+        }
+    }
+    if gains != best.0 {
+        ctrl.set_gains(best.0)?;
+    }
+    let outcome = if best.2 <= cfg.tolerance_uv {
+        WhiteOutcome::Converged
+    } else {
+        WhiteOutcome::BestEffort
+    };
+    Ok(WhiteResult {
+        outcome,
+        gains: best.0,
+        measured: best.1,
+        delta_uv: best.2,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuminanceResult {
+    pub brightness: u16,
+    pub measured: f64,
+    /// False when even full brightness stays below the target.
+    pub reached: bool,
+}
+
+/// Sets the brightness control whose reading is closest to `target` cd/m².
+pub fn adjust_luminance(
+    ctrl: &mut impl MonitorControl,
+    meter: &mut impl Meter,
+    target: f64,
+    max_brightness: u16,
+) -> Result<LuminanceResult, AdjustError> {
+    fn read_at(ctrl: &mut impl MonitorControl, meter: &mut impl Meter, b: u16) -> Result<f64, AdjustError> {
+        ctrl.set(Vcp::Brightness, b)?;
+        Ok(meter.read()?.y)
+    }
+    let top = read_at(ctrl, meter, max_brightness)?;
+    if top < target {
+        return Ok(LuminanceResult {
+            brightness: max_brightness,
+            measured: top,
+            reached: false,
+        });
+    }
+    let (mut lo, mut hi) = (0u16, max_brightness);
+    let mut best = (max_brightness, top);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let y = read_at(ctrl, meter, mid)?;
+        if (y - target).abs() < (best.1 - target).abs() {
+            best = (mid, y);
+        }
+        if y < target { lo = mid } else { hi = mid }
+    }
+    if ctrl.get(Vcp::Brightness)? != best.0 {
+        ctrl.set(Vcp::Brightness, best.0)?;
+    }
+    Ok(LuminanceResult {
+        brightness: best.0,
+        measured: best.1,
+        reached: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{D50, D65};
+    use crate::ddc::Snapshot;
+    use crate::sim::SimPanel;
+
+    fn adjustable_panel(noise: f64) -> SimPanel {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| p.noise = noise);
+        let mut snap = Snapshot::capture(&mut panel.control()).unwrap();
+        snap.enter_adjustable(&mut panel.control(), 0x0B).unwrap();
+        panel
+    }
+
+    fn true_white(panel: &SimPanel) -> Xyz {
+        panel.with(|p| p.white())
+    }
+
+    #[test]
+    fn green_tinted_panel_converges_to_d65_and_d50() {
+        for target in [D65, D50] {
+            let panel = adjustable_panel(0.0);
+            assert!(
+                true_white(&panel).chromaticity().delta_uv(target) > 0.005,
+                "start must be off target"
+            );
+            let r = adjust_white(&mut panel.control(), &mut panel.meter(), target, WhiteConfig::default()).unwrap();
+            assert_eq!(r.outcome, WhiteOutcome::Converged, "{r:?}");
+            let actual = true_white(&panel).chromaticity().delta_uv(target);
+            assert!(actual <= 0.002, "panel shows {actual} off target");
+            assert!(
+                panel.with(|p| p.readings) <= 4 + 6,
+                "too many readings: {}",
+                panel.with(|p| p.readings)
+            );
+        }
+    }
+
+    #[test]
+    fn white_keeps_one_gain_at_maximum() {
+        let panel = adjustable_panel(0.0);
+        let r = adjust_white(&mut panel.control(), &mut panel.meter(), D65, WhiteConfig::default()).unwrap();
+        let top = *r.gains.iter().max().unwrap();
+        assert!(top >= 99, "gave up luminance: {:?}", r.gains);
+        assert!(r.gains.iter().all(|&g| g <= 100));
+    }
+
+    #[test]
+    fn converges_through_meter_noise() {
+        let panel = adjustable_panel(0.003);
+        let r = adjust_white(&mut panel.control(), &mut panel.meter(), D65, WhiteConfig::default()).unwrap();
+        assert_ne!(r.outcome, WhiteOutcome::Unreachable);
+        let actual = true_white(&panel).chromaticity().delta_uv(D65);
+        assert!(actual <= 0.003, "panel shows {actual} off target");
+    }
+
+    #[test]
+    fn converged_means_within_the_requested_tolerance() {
+        // A strongly nonlinear panel, so the first solve lands outside the tolerance.
+        for tolerance_uv in [0.0006, 0.0008, 0.001, 0.0015] {
+            let panel = adjustable_panel(0.0);
+            panel.with(|p| p.gain_response = 1.8);
+            let cfg = WhiteConfig {
+                tolerance_uv,
+                ..WhiteConfig::default()
+            };
+            let r = adjust_white(&mut panel.control(), &mut panel.meter(), D50, cfg).unwrap();
+            if r.outcome == WhiteOutcome::Converged {
+                let actual = true_white(&panel).chromaticity().delta_uv(D50);
+                assert!(
+                    actual <= tolerance_uv,
+                    "converged at {actual}, asked for {tolerance_uv}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn best_effort_leaves_the_reported_gains_on_the_monitor() {
+        let mut best_effort_runs = 0;
+        for noise in [0.004, 0.008, 0.012, 0.016, 0.02] {
+            let panel = adjustable_panel(noise);
+            let cfg = WhiteConfig {
+                tolerance_uv: 0.00005,
+                ..WhiteConfig::default()
+            };
+            let r = adjust_white(&mut panel.control(), &mut panel.meter(), D65, cfg).unwrap();
+            if r.outcome == WhiteOutcome::BestEffort {
+                best_effort_runs += 1;
+                assert_eq!(panel.control().gains().unwrap(), r.gains, "noise {noise}");
+            }
+        }
+        assert!(best_effort_runs >= 3, "test no longer exercises best effort");
+    }
+
+    #[test]
+    fn target_outside_the_gamut_is_unreachable_and_puts_gains_back() {
+        let panel = adjustable_panel(0.0);
+        let before = panel.control().gains().unwrap();
+        let deep_cyan = Chromaticity { x: 0.10, y: 0.50 };
+        let r = adjust_white(
+            &mut panel.control(),
+            &mut panel.meter(),
+            deep_cyan,
+            WhiteConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(r.outcome, WhiteOutcome::Unreachable);
+        assert_eq!(panel.control().gains().unwrap(), before);
+    }
+
+    #[test]
+    fn luminance_lands_within_three_percent() {
+        let panel = adjustable_panel(0.0);
+        let r = adjust_luminance(&mut panel.control(), &mut panel.meter(), 120.0, 100).unwrap();
+        assert!(r.reached);
+        let shown = true_white(&panel).y;
+        assert!((shown - 120.0).abs() / 120.0 < 0.03, "shows {shown} cd/m²");
+        assert_eq!(panel.control().get(Vcp::Brightness).unwrap(), r.brightness);
+    }
+
+    #[test]
+    fn luminance_above_maximum_reports_not_reached_at_full_brightness() {
+        let panel = adjustable_panel(0.0);
+        let r = adjust_luminance(&mut panel.control(), &mut panel.meter(), 400.0, 100).unwrap();
+        assert!(!r.reached);
+        assert_eq!(r.brightness, 100);
+        assert_eq!(panel.control().get(Vcp::Brightness).unwrap(), 100);
+    }
+
+    #[test]
+    fn invert_gives_identity() {
+        let m = [[2.0, 0.5, 0.1], [0.3, 1.5, 0.2], [0.05, 0.1, 3.0]];
+        let inv = invert(m).unwrap();
+        for (r, row) in m.iter().enumerate() {
+            for c in 0..3 {
+                let v: f64 = row.iter().zip(&inv).map(|(a, inv_row)| a * inv_row[c]).sum();
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 1e-12, "({r},{c}) = {v}");
+            }
+        }
+        assert_eq!(invert([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 1.0]]), None);
+    }
+}

@@ -1,0 +1,11 @@
+//! Meridian's calibration logic: targets, matching, monitor control and Argyll parsing.
+//! Nothing here touches hardware; backends implement [`ddc::MonitorControl`] and
+//! [`adjust::Meter`].
+
+pub mod adjust;
+pub mod argyll;
+pub mod color;
+pub mod ddc;
+pub mod goal;
+pub mod matching;
+pub mod sim;

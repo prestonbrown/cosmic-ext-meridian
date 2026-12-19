@@ -3439,6 +3439,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "cosmic-client-toolkit",
  "cosmic-text 0.14.2",
  "ctrlc",
  "ddc",

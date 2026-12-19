@@ -11,3 +11,7 @@ pub mod recovery;
 pub mod session;
 pub mod spotread;
 pub mod store;
+pub mod window;
+
+/// What the app's windows are called to the desktop.
+pub const APP_ID: &str = "io.github.prestonbrown.Meridian";

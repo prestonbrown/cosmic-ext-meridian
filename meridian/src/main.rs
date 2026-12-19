@@ -317,7 +317,7 @@ impl cosmic::Application for App {
     type Executor = cosmic::executor::Default;
     type Flags = Flags;
     type Message = Message;
-    const APP_ID: &'static str = "io.github.prestonbrown.Meridian";
+    const APP_ID: &'static str = meridian_hw::APP_ID;
 
     fn core(&self) -> &Core {
         &self.core

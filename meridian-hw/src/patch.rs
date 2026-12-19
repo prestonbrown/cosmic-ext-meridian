@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
@@ -37,6 +37,7 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
 use crate::progress::Progress;
+use crate::{APP_ID, window};
 
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
 /// How often the bar and the time left are drawn again.
@@ -67,7 +68,8 @@ pub struct PatchScreen {
 }
 
 impl PatchScreen {
-    /// Covers the output named `connector`. Esc on it sets `cancel`.
+    /// Covers the output named `connector`, after sending the app's own window to another one
+    /// where the compositor allows it. Esc on it sets `cancel`.
     pub fn open(connector: &str, cancel: Arc<AtomicBool>) -> Result<Self> {
         let (requests, inbox) = channel();
         let failure = Arc::new(Mutex::new(None));
@@ -78,6 +80,9 @@ impl PatchScreen {
         };
         let (name, report) = (connector.to_string(), failure.clone());
         let thread = thread::spawn(move || {
+            if let Err(e) = window::move_off(APP_ID, &name) {
+                eprintln!("{:?} cannot move the window off {name}: {e:#}", SystemTime::now());
+            }
             if let Err(e) = run(&name, inbox, keys)
                 && let Ok(mut f) = report.lock()
             {
@@ -225,7 +230,7 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
             let shell = XdgShell::bind(&globals, &qh).context("the compositor has no xdg shell")?;
             let window = shell.create_window(surface, WindowDecorations::None, &qh);
             window.set_title("Meridian");
-            window.set_app_id("io.github.prestonbrown.Meridian");
+            window.set_app_id(APP_ID);
             window.set_fullscreen(Some(&output));
             window.commit();
             Cover::Window(window)

@@ -30,6 +30,7 @@ struct Faults {
     misplaced: Cell<(usize, f64)>,
     unplugged: Cell<usize>,
     zero_tries: Cell<usize>,
+    lose_next: Cell<bool>,
     covering: Cell<usize>,
     covered: Cell<usize>,
 }
@@ -112,6 +113,11 @@ impl FakeRig {
     /// The meter sees a steady `light` from somewhere else for this many readings.
     pub fn misplace_meter_for(&self, readings: usize, light: f64) {
         self.faults.misplaced.set((readings, light));
+    }
+
+    /// The next reading fails, and those after it work again.
+    pub fn lose_next_reading(&self) {
+        self.faults.lose_next.set(true);
     }
 
     /// The meter asks this many times for its cap at every start. All but the last try fail.
@@ -236,6 +242,9 @@ struct FakeMeter {
 impl Meter for FakeMeter {
     fn read(&mut self) -> Result<Xyz, MeterError> {
         std::thread::sleep(self.time);
+        if self.faults.lose_next.take() {
+            return Err(MeterError::Failed("the meter was unplugged".into()));
+        }
         match self.faults.readings_left.get() {
             Some(0) => return Err(MeterError::Failed("the meter was unplugged".into())),
             Some(n) => self.faults.readings_left.set(Some(n - 1)),

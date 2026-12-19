@@ -45,8 +45,12 @@ pub struct Compare {
     ready: Option<(usize, Setting)>,
     setting: Setting,
     show: Show,
-    /// The surfaces covering the display that looks right, and the one being moved.
-    covers: [Option<window::Id>; 2],
+    /// The color can be moved too, not only the brightness.
+    color: bool,
+    /// The surfaces covering the display that looks right and the one being moved.
+    covers: [Option<(window::Id, WlOutput)>; 2],
+    /// What is happening since the user was done.
+    pub ending: Option<&'static str>,
 }
 
 impl Compare {
@@ -61,36 +65,65 @@ impl Compare {
                 brightness: 0,
             },
             show: Show::White,
-            covers: [None; 2],
+            color: true,
+            covers: [None, None],
+            ending: None,
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.is_some()
+        self.ready.is_some() && self.ending.is_none()
     }
 
-    /// Covers the displays once the next one can be moved. `output` finds one by connector.
+    /// Covers both displays once the next one can be moved, or neither when one cannot be
+    /// covered. `output` finds one by connector.
     pub fn follow(&mut self, output: impl Fn(&str) -> Option<WlOutput>) -> Task<Message> {
         let mut tasks = Vec::new();
-        for Event::Ready { display, start } in self.job.events() {
+        for Event::Ready { display, start, color } in self.job.events() {
+            if self.ending.is_some() {
+                break;
+            }
             self.ready = Some((display, start));
-            self.setting = start;
-            let plans = [Some(&self.beside), self.moving.get(display)];
-            for (cover, plan) in self.covers.iter_mut().zip(plans) {
-                if cover.is_none()
-                    && let Some(output) = plan.and_then(|p| output(&p.connector))
-                {
+            (self.setting, self.color) = (start, color);
+            let find = |plan: &DisplayPlan| output(&plan.connector);
+            let found = find(&self.beside).zip(self.moving.get(display).and_then(find));
+            let Some((beside, moving)) = found else {
+                tasks.push(self.uncover());
+                continue;
+            };
+            for (cover, output) in self.covers.iter_mut().zip([beside, moving]) {
+                if cover.is_none() {
                     let id = window::Id::unique();
-                    *cover = Some(id);
-                    tasks.push(get_layer_surface(over(id, output)));
+                    tasks.push(get_layer_surface(over(id, output.clone())));
+                    *cover = Some((id, output));
                 }
             }
         }
         Task::batch(tasks)
     }
 
+    /// Uncovers both displays when one of them is gone. The window has the controls too.
+    pub fn lost(&mut self, output: &WlOutput) -> Task<Message> {
+        if self.covers.iter().flatten().any(|(_, o)| o == output) {
+            self.uncover()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Stops and puts the settings back.
+    pub fn cancel(&mut self) -> Task<Message> {
+        self.job.cancel();
+        self.end("Putting your settings back")
+    }
+
+    fn end(&mut self, what: &'static str) -> Task<Message> {
+        self.ending = Some(what);
+        self.uncover()
+    }
+
     pub fn press(&mut self, press: Press) -> Task<Message> {
-        let Some((_, start)) = self.ready else {
+        let Some((_, start)) = self.ready.filter(|_| self.ending.is_none()) else {
             return Task::none();
         };
         match press {
@@ -102,8 +135,14 @@ impl Compare {
                 self.ready = None;
                 return uncover(self.covers[1].take());
             }
-            Press::Keep => self.job.send(Command::Keep),
-            Press::Undo => self.job.send(Command::Undo),
+            Press::Keep => {
+                self.job.send(Command::Keep);
+                return self.end("Saving the match");
+            }
+            Press::Undo => {
+                self.job.send(Command::Undo);
+                return self.end("Putting your settings back");
+            }
         }
         Task::none()
     }
@@ -120,10 +159,14 @@ impl Compare {
     /// The whole of a covered display.
     pub fn cover(&self, id: window::Id) -> Element<'_, Message> {
         let (beside, moving) = (self.beside.desk, self.ready.and_then(|(i, _)| self.moving[i].desk));
-        let (card, (x, y)) = if self.covers[1] == Some(id) {
+        let (card, (x, y)) = if self.covers[1].as_ref().is_some_and(|(cover, _)| *cover == id) {
             (self.controls(), away(moving, beside))
         } else {
-            let this = widget::text::body("This one looks right. Match the other one to it.");
+            let this = widget::row::with_children(vec![
+                widget::text::body("This one looks right. Match the other one to it.").into(),
+                widget::button::standard("Undo").on_press(Message::Cancel).into(),
+            ]);
+            let this = this.spacing(16).align_y(Alignment::Center);
             (this.into(), away(beside, moving))
         };
         let card = widget::container(card).padding(20).class(theme::Container::custom(|_| {
@@ -206,33 +249,36 @@ impl Compare {
             let keep = widget::button::suggested("They match. Keep");
             keep.on_press(press(Press::Keep)).into()
         });
-        widget::column::with_children(vec![
+        let mut card: Vec<Element<'_, Message>> = vec![
             widget::text::title4(format!("Make this look like the {}", self.beside.sized_name())).into(),
             widget::row::with_children(Vec::from(shows)).spacing(8).into(),
-            row(
-                "Cooler",
-                "Warmer",
-                widget::slider(-REACH..=REACH, now.look.warmth, warmth).into(),
-            ),
-            row(
-                "Pinker",
-                "Greener",
-                widget::slider(-REACH..=REACH, now.look.green, green).into(),
-            ),
-            row(
-                "Dimmer",
-                "Brighter",
-                widget::slider(0..=100, now.brightness, brightness).into(),
-            ),
-            widget::text::caption("Look back and forth. Get the white right first, then check the photo.").into(),
+        ];
+        if self.color {
+            let warmth = widget::slider(-REACH..=REACH, now.look.warmth, warmth);
+            let green = widget::slider(-REACH..=REACH, now.look.green, green);
+            card.push(row("Cooler", "Warmer", warmth.into()));
+            card.push(row("Pinker", "Greener", green.into()));
+        }
+        let brightness = widget::slider(0..=100, now.brightness, brightness);
+        card.push(row("Dimmer", "Brighter", brightness.into()));
+        card.push(
+            widget::text::caption(if self.color {
+                "Look back and forth. Get the white right first, then check the photo."
+            } else {
+                "This display is in its sRGB mode, which fixes its color. To match color, undo and choose this one as the one that looks right."
+            })
+            .into(),
+        );
+        card.push(
             widget::row::with_children(buttons)
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
-        ])
-        .spacing(14)
-        .width(Length::Fixed(480.0))
-        .into()
+        );
+        widget::column::with_children(card)
+            .spacing(14)
+            .width(Length::Fixed(480.0))
+            .into()
     }
 
     /// The same controls in the window, for when the displays cannot be covered.
@@ -258,8 +304,8 @@ fn row<'a>(less: &'a str, more: &'a str, slider: Element<'a, Message>) -> Elemen
     .into()
 }
 
-fn uncover(cover: Option<window::Id>) -> Task<Message> {
-    cover.map_or_else(Task::none, destroy_layer_surface)
+fn uncover(cover: Option<(window::Id, WlOutput)>) -> Task<Message> {
+    cover.map_or_else(Task::none, |(id, _)| destroy_layer_surface(id))
 }
 
 fn over(id: window::Id, output: WlOutput) -> SctkLayerSurfaceSettings {
@@ -318,5 +364,43 @@ mod tests {
         for (other, expected) in cases {
             assert_eq!(away(here, other), expected, "{other:?}");
         }
+    }
+
+    #[test]
+    fn nothing_moves_a_display_after_the_user_is_done() {
+        let root = std::env::temp_dir().join(format!("meridian-compare-{}", std::process::id()));
+        let mut moving = crate::job::find_displays(true);
+        let beside = moving.remove(1);
+        let plan = meridian_hw::eye::Plan {
+            displays: moving.clone(),
+            beside: beside.name.clone(),
+            dirs: meridian_hw::session::Dirs {
+                data: root.join("data"),
+                profiles: root.join("icc"),
+                recovery: root.join("restore"),
+            },
+        };
+        let mut compare = Compare::new(Job::by_eye(plan, true), beside, moving.clone());
+        while !compare.is_ready() {
+            assert!(compare.job.result().is_none(), "ended before it was ready");
+            drop(compare.follow(|_| None));
+        }
+        let at = |brightness| Setting {
+            look: Look::default(),
+            brightness,
+        };
+        for press in [Press::Move(at(21)), Press::Keep, Press::Move(at(90)), Press::Undo] {
+            drop(compare.press(press));
+        }
+        assert!(!compare.is_ready());
+        let result = loop {
+            if let Some(result) = compare.job.result() {
+                break result;
+            }
+        };
+        assert_eq!(result.unwrap(), meridian_hw::session::Ending::Kept);
+        let kept = meridian_hw::store::by_eye(&root.join("data"), &moving[0].key).unwrap();
+        assert_eq!(kept.brightness, 21);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

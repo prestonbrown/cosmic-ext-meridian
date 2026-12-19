@@ -11,7 +11,7 @@ use meridian_core::ddc::{MonitorControl, Snapshot, Vcp};
 use meridian_core::eye::Look;
 
 use crate::session;
-use crate::session::{Dirs, DisplayPlan, Ending, Rig, capture, now, restore_leftovers};
+use crate::session::{Dirs, DisplayPlan, Ending, Rig, SRGB_PRESET, capture, now, restore_leftovers};
 use crate::store::{self, ByEye};
 
 #[derive(Debug, Clone)]
@@ -32,7 +32,12 @@ pub struct Setting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// The display, an index into the plan, can be moved, and stands like this.
-    Ready { display: usize, start: Setting },
+    Ready {
+        display: usize,
+        start: Setting,
+        /// False in the sRGB mode, which fixes the color. The brightness can still be moved.
+        color: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,20 +75,28 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
         };
         let mut control = rig.control(display)?.with_context(cannot)?;
         let slot = capture(&mut control, index, display, &plan.dirs.recovery, snapshots)?.with_context(cannot)?;
-        control.set(Vcp::Preset, slot.preset)?;
+        // Leaving the sRGB mode would lose its smaller color range, and any calibration made in it.
+        let taken = snapshots.iter().find(|(i, _)| *i == index);
+        let color = taken.is_none_or(|(_, s)| s.original.preset != SRGB_PRESET);
+        control.set(Vcp::Preset, if color { slot.preset } else { SRGB_PRESET })?;
         let start = Setting {
             look: Look::default(),
             brightness: control.get(Vcp::Brightness)?,
         };
-        let _ = ch.events.send(Event::Ready { display: index, start });
-        let (setting, ended) = follow(&mut control, slot.gains, start, ch)?;
+        let _ = ch.events.send(Event::Ready {
+            display: index,
+            start,
+            color,
+        });
+        let gains = color.then_some(slot.gains);
+        let (setting, ended) = follow(&mut control, gains, start, ch)?;
         records.push((
             display,
             ByEye {
                 taken_at: now(),
                 beside: plan.beside.clone(),
                 brightness: setting.brightness,
-                gains: setting.look.gains(slot.gains),
+                gains: gains.map(|g| setting.look.gains(g)),
             },
         ));
         match ended {
@@ -92,16 +105,26 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
             _ => {}
         }
     }
+    let mut written = Vec::new();
     for (display, record) in records {
-        store::add_by_eye(&plan.dirs.data, &display.key, &record).context("the match could not be saved")?;
+        match store::add_by_eye(&plan.dirs.data, &display.key, &record) {
+            Ok(path) => written.push(path),
+            Err(e) => {
+                // Every display is put back, so none of them is matched.
+                for path in written {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e).context("the match could not be saved");
+            }
+        }
     }
     Ok(Ending::Kept)
 }
 
-/// Sets the display as the user moves it. Returns how it was left, and what ended it.
+/// Sets the display as the user moves it, and its color only with `gains`. Returns how it was left, and what ended it.
 fn follow(
     control: &mut Box<dyn MonitorControl>,
-    gains: [u16; 3],
+    gains: Option<[u16; 3]>,
     start: Setting,
     ch: &Channels,
 ) -> Result<(Setting, Command)> {
@@ -125,9 +148,11 @@ fn follow(
             }
         }
         if let Some(wanted) = wanted {
-            let (from, to) = (now.look.gains(gains), wanted.look.gains(gains));
-            if from != to {
-                control.set_gains(to)?;
+            if let Some(gains) = gains {
+                let (from, to) = (now.look.gains(gains), wanted.look.gains(gains));
+                if from != to {
+                    control.set_gains(to)?;
+                }
             }
             if wanted.brightness != now.brightness {
                 control.set(Vcp::Brightness, wanted.brightness)?;
@@ -159,7 +184,10 @@ mod tests {
 
     /// Runs with every command already given, on the simulated displays from `first` on.
     fn play(test: &str, first: usize, commands: &[Command]) -> (Result<Ending>, FakeRig, Plan) {
-        let mut rig = FakeRig::two_displays();
+        play_on(FakeRig::two_displays(), test, first, commands)
+    }
+
+    fn play_on(mut rig: FakeRig, test: &str, first: usize, commands: &[Command]) -> (Result<Ending>, FakeRig, Plan) {
         let root = std::env::temp_dir().join(format!("meridian-eye-{}-{test}", std::process::id()));
         let plan = Plan {
             displays: rig.displays().split_off(first),
@@ -207,9 +235,9 @@ mod tests {
         assert_eq!(result.unwrap(), Ending::Kept);
         let kept = store::by_eye(&plan.dirs.data, &plan.displays[0].key).unwrap();
         let now = state(&rig, 1);
-        assert_eq!((now.brightness, now.gains), (33, kept.gains));
+        assert_eq!((now.brightness, Some(now.gains)), (33, kept.gains));
         assert_eq!((kept.brightness, kept.beside.as_str()), (33, "Other"));
-        assert_eq!(kept.gains, last.look.gains(state(&FakeRig::two_displays(), 1).gains));
+        assert_eq!(now.gains, last.look.gains(state(&FakeRig::two_displays(), 1).gains));
         clean(&plan);
     }
 
@@ -229,24 +257,100 @@ mod tests {
     }
 
     #[test]
-    fn a_display_without_controls_is_named_and_nothing_stays_changed() {
+    fn an_srgb_mode_is_kept_and_only_its_brightness_moves() {
+        let rig = FakeRig::two_displays();
+        rig.panel(0).with(|m| m.preset = SRGB_PRESET);
+        let before = state(&rig, 0);
+        let moved = Command::Set(setting(20, 20, 41));
+        let (result, rig, plan) = play_on(rig, "srgb", 0, &[moved, Command::Keep]);
+        assert_eq!(result.unwrap(), Ending::Kept);
+        let after = state(&rig, 0);
+        assert_eq!(
+            after,
+            PanelState {
+                brightness: 41,
+                ..before
+            }
+        );
+        let kept = store::by_eye(&plan.dirs.data, &plan.displays[0].key).unwrap();
+        assert_eq!((kept.brightness, kept.gains), (41, None));
+        clean(&plan);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_takes_the_others_with_it() {
+        let rig = FakeRig::two_displays();
+        let before = [0, 1].map(|i| state(&rig, i));
+        let data = std::env::temp_dir().join(format!("meridian-eye-{}-unsaved/data", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        // A file where the second display's folder belongs.
+        std::fs::write(data.join(&rig.displays()[1].key), "").unwrap();
+        let set = Command::Set(setting(5, 5, 20));
+        let (result, rig, plan) = play_on(rig, "unsaved", 0, &[set, Command::Next, set, Command::Keep]);
+        assert!(result.is_err());
+        assert_eq!([0, 1].map(|i| state(&rig, i)), before);
+        assert!(store::by_eye(&data, &plan.displays[0].key).is_none());
+        clean(&plan);
+    }
+
+    #[test]
+    fn cancel_puts_the_display_back_while_the_user_is_still_moving_it() {
         let mut rig = FakeRig::two_displays();
-        rig.remove_control(1);
-        let plan = Plan {
-            displays: rig.displays().split_off(1),
-            beside: "Other".into(),
-            dirs: Dirs {
-                data: "/nonexistent".into(),
-                profiles: "/nonexistent".into(),
-                recovery: "/nonexistent".into(),
-            },
-        };
+        let before = state(&rig, 0);
+        let (_, _, plan) = play("cancel", 0, &[Command::Undo]);
+        let (events, shown) = channel();
+        let (answers, commands) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let user = std::thread::spawn(move || {
+            shown.recv().unwrap();
+            answers.send(Command::Set(setting(9, 0, 10))).unwrap();
+            stop.store(true, Ordering::Relaxed);
+            // The window stays open until the run is over.
+            shown.iter().count();
+            drop(answers);
+        });
         let ch = Channels {
-            events: channel().0,
-            commands: channel().1,
-            cancel: Arc::default(),
+            events,
+            commands,
+            cancel,
         };
-        let why = run(&plan, &mut rig, &ch).unwrap_err().to_string();
-        assert!(why.contains(&plan.displays[0].name), "{why}");
+        assert_eq!(run(&plan, &mut rig, &ch).unwrap(), Ending::Canceled);
+        drop(ch);
+        user.join().unwrap();
+        assert_eq!(state(&rig, 0), before);
+        clean(&plan);
+    }
+
+    #[test]
+    fn settings_an_interrupted_run_left_are_restored_before_anything_is_saved() {
+        let rig = FakeRig::two_displays();
+        let before = state(&rig, 0);
+        let display = &rig.displays()[0];
+        let root = std::env::temp_dir().join(format!("meridian-eye-{}-left", std::process::id()));
+        let dir = root.join("restore");
+        Snapshot::capture(&mut rig.panel(0).control(), &mut |s| {
+            recovery::save(&dir, display, s).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        rig.panel(0).with(|m| m.brightness = 3);
+        let (result, rig, plan) = play_on(rig, "left", 0, &[Command::Undo]);
+        assert_eq!(result.unwrap(), Ending::Undone);
+        assert_eq!(state(&rig, 0), before);
+        clean(&plan);
+    }
+
+    #[test]
+    fn a_display_without_controls_is_named_and_nothing_stays_changed() {
+        let rig = FakeRig::two_displays();
+        let before = state(&rig, 0);
+        rig.remove_control(1);
+        let set = Command::Set(setting(9, 9, 9));
+        let (result, rig, plan) = play_on(rig, "fixed", 0, &[set, Command::Next]);
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains(&plan.displays[1].name), "{why}");
+        assert_eq!(state(&rig, 0), before);
+        clean(&plan);
     }
 }

@@ -26,7 +26,7 @@ use crate::store::{Accuracy, Checked, Kind, Record};
 use crate::{recovery, store};
 
 /// The MCCS color preset for sRGB.
-const SRGB_PRESET: u16 = 0x01;
+pub(crate) const SRGB_PRESET: u16 = 0x01;
 /// Less light than this on a white patch means the meter is not on it.
 const LIT: f64 = 5.0;
 
@@ -567,11 +567,19 @@ impl Session<'_> {
                 },
             };
             let mut station = rig.open(display)?;
-            if let Some(white) = self.find_meter(&mut station, &mut meter)? {
-                return Ok((station, meter, white));
+            match self.find_meter(&mut station, &mut meter) {
+                Ok(Some(white)) => return Ok((station, meter, white)),
+                Ok(None) => {
+                    trouble = Some(Trouble::NotSeen);
+                    zeroed = keep.then_some(meter);
+                }
+                // It may have been unplugged to move it, after it found its zero.
+                Err(e) if keep && e.is::<MeterError>() => {
+                    self.check_cancel()?;
+                    trouble = Some(Trouble::NoMeter);
+                }
+                Err(e) => return Err(e),
             }
-            trouble = Some(Trouble::NotSeen);
-            zeroed = keep.then_some(meter);
         }
     }
 
@@ -1083,6 +1091,27 @@ mod tests {
             let run = play(rig, p, Command::Undo, None);
             assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
             assert_eq!(questions(&run), expected, "{zero_first} {missed}");
+        }
+    }
+
+    #[test]
+    fn a_meter_lost_around_its_zeroing_is_asked_for_and_zeroed_again() {
+        let (zero, place, lost) = (("zero", false), ("place", false), ("place", true));
+        type Setup = fn(&FakeRig);
+        let cases: [(bool, Setup, Vec<_>); 2] = [
+            (false, |r| r.unplug_meter_for(1), vec![place, lost, zero, place]),
+            (true, |r| r.lose_next_reading(), vec![zero, place, lost, zero, place]),
+        ];
+        for (zero_first, setup, expected) in cases {
+            let rig = FakeRig::two_displays();
+            rig.zero_tries(1);
+            setup(&rig);
+            let mut p = plan(&rig, Goal::Vivid, dirs(&format!("lost-{zero_first}")));
+            p.displays.truncate(1);
+            p.zero_first = zero_first;
+            let run = play(rig, p, Command::Undo, None);
+            assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
+            assert_eq!(questions(&run), expected, "{zero_first}");
         }
     }
 

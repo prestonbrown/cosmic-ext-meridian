@@ -120,11 +120,12 @@ pub struct ByEye {
     /// The display it was compared with.
     pub beside: String,
     pub brightness: u16,
-    pub gains: [u16; 3],
+    /// `None` in a mode that fixes them.
+    pub gains: Option<[u16; 3]>,
 }
 
-pub fn add_by_eye(dir: &Path, display: &str, record: &ByEye) -> io::Result<()> {
-    write(dir, display, &format!("{:012}-eye.json", record.taken_at), record).map(|_| ())
+pub fn add_by_eye(dir: &Path, display: &str, record: &ByEye) -> io::Result<PathBuf> {
+    write(dir, display, &format!("{:012}-eye.json", record.taken_at), record)
 }
 
 /// The last time this display was matched by eye.
@@ -180,7 +181,7 @@ mod tests {
                 taken_at,
                 beside: beside.into(),
                 brightness: 40,
-                gains: [100; 3],
+                gains: None,
             };
             add_by_eye(&dir, "A", &eye).unwrap();
         }

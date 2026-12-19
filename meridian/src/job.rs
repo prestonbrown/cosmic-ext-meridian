@@ -130,7 +130,8 @@ fn restore_kept(fake: &FakeRig, dirs: &Dirs) {
         let eye = store::by_eye(&dirs.data, &display.key);
         let eye = eye.filter(|e| kept.is_none_or(|r| e.taken_at >= r.taken_at));
         let measured = kept.and_then(|r| r.brightness.zip(r.gains));
-        if let Some((brightness, gains)) = eye.map(|e| (e.brightness, e.gains)).or(measured) {
+        let moved = eye.and_then(|e| Some((e.brightness, e.gains?)));
+        if let Some((brightness, gains)) = moved.or(measured) {
             fake.panel(i).with(|m| {
                 m.preset = USER_2;
                 m.user_gains.insert(USER_2, gains);

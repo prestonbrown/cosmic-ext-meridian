@@ -489,8 +489,8 @@ impl cosmic::Application for App {
         let outputs = event::listen_with(|event, _, _| match event {
             event::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Output(change, output))) => {
                 let name = match change {
-                    wayland::OutputEvent::Created(info) => info?.name,
-                    wayland::OutputEvent::InfoUpdate(info) => info.name,
+                    wayland::OutputEvent::Created(info) => Some(info?.name?),
+                    wayland::OutputEvent::InfoUpdate(info) => Some(info.name?),
                     wayland::OutputEvent::Removed => None,
                 };
                 Some(Message::Output(output, name))
@@ -606,7 +606,11 @@ impl cosmic::Application for App {
             }
             Message::Output(output, name) => {
                 self.wl_outputs.retain(|(o, _)| *o != output);
-                self.wl_outputs.extend(name.map(|n| (output, n)));
+                if let Some(name) = name {
+                    self.wl_outputs.push((output, name));
+                } else if let Page::Comparing(compare) = &mut self.page {
+                    return compare.lost(&output);
+                }
             }
             Message::ByEye => self.page = Page::ChooseByEye,
             Message::Beside(index) => self.compare(index),
@@ -615,8 +619,8 @@ impl cosmic::Application for App {
                     return compare.press(press);
                 }
             }
-            Message::Cancel => match (&self.job, &self.page) {
-                (None, Page::Comparing(compare)) => compare.job.cancel(),
+            Message::Cancel => match (&self.job, &mut self.page) {
+                (None, Page::Comparing(compare)) => return compare.cancel(),
                 (Some(job), _) => {
                     job.cancel();
                     self.page = Page::Ending("Putting your settings back");
@@ -744,10 +748,7 @@ impl cosmic::Application for App {
             Page::Results(results) => results::view(results, self.expert),
             Page::ChooseByEye => self.choose_by_eye(),
             Page::Comparing(compare) => self.comparing(compare),
-            Page::Ending(what) => centered(vec![
-                widget::progress_bar::indeterminate_circular().size(40.0).into(),
-                widget::text::title3(format!("{what}…")).into(),
-            ]),
+            Page::Ending(what) => ending(what),
         };
         let page = widget::column::with_children(vec![page])
             .max_width(720)
@@ -767,6 +768,13 @@ fn centered<'a>(children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     .padding([72, 0, 0, 0])
     .center_x(Length::Fill)
     .into()
+}
+
+fn ending<'a>(what: &str) -> Element<'a, Message> {
+    centered(vec![
+        widget::progress_bar::indeterminate_circular().size(40.0).into(),
+        widget::text::title3(format!("{what}…")).into(),
+    ])
 }
 
 fn centered_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
@@ -804,6 +812,9 @@ impl App {
     }
 
     fn comparing<'a>(&'a self, compare: &'a Compare) -> Element<'a, Message> {
+        if let Some(what) = compare.ending {
+            return ending(what);
+        }
         let mut parts = vec![self.desk(None, art::Screen::Picture)];
         parts.extend(compare.page());
         run_page(parts)

@@ -207,7 +207,7 @@ mod tests {
             taken_at,
             beside: "Other".into(),
             brightness: 40,
-            gains: [100; 3],
+            gains: None,
         };
         // A match by eye counts from when it was made, until the next calibration.
         let (ok, text) = status(&drifted, Some(&eye(2 * day)), 3 * day);

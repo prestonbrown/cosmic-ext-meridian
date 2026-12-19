@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use cosmic_client_toolkit::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
 use cosmic_client_toolkit::cosmic_protocols::toplevel_management::v1::client::zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1 as Capability;
 use cosmic_client_toolkit::toplevel_info::{ToplevelInfoHandler, ToplevelInfoState};
 use cosmic_client_toolkit::toplevel_management::{ToplevelManagerHandler, ToplevelManagerState};
@@ -21,7 +22,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_tople
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1;
 
 /// Sends the windows of `app_id` that are on the output named `connector` to another output,
-/// and keeps the keyboard in them. Returns how many moved: none when there is no other
+/// and keeps the keyboard in the one that has it. Returns how many moved: none when there is no other
 /// output, or the compositor does not offer this.
 pub fn move_off(app_id: &str, connector: &str) -> Result<usize> {
     let conn = Connection::connect_to_env()?;
@@ -105,11 +106,15 @@ impl App {
             .toplevels
             .toplevels()
             .filter(|t| t.app_id == app_id && t.workspace.iter().any(|w| from.workspaces.contains(w)))
-            .filter_map(|t| t.cosmic_toplevel.as_ref());
+            .filter(|t| !t.state.contains(&State::Minimized))
+            .filter_map(|t| Some((t.cosmic_toplevel.as_ref()?, t.state.contains(&State::Activated))));
         let mut moved = 0;
-        for window in windows {
+        for (window, has_keyboard) in windows {
             self.manager.manager.move_to_ext_workspace(window, workspace, output);
-            self.manager.manager.activate(window, &seat);
+            // The move drops the keyboard. A window that did not have it must not take it.
+            if has_keyboard {
+                self.manager.manager.activate(window, &seat);
+            }
             moved += 1;
         }
         Ok(moved)

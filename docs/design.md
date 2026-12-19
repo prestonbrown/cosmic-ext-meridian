@@ -194,6 +194,7 @@ The user names the display that looks right. The same white, gray or photo then 
 a card on the other one moves its warmth, green and brightness. The card stays away from the edge
 between the displays. It uses the same gains, snapshot and undo as a calibration, and needs no
 meter. It is recorded as made by eye, with no accuracy. The next calibration replaces it.
+A display in its sRGB mode stays in it, so there only the brightness moves.
 
 A Flatpak cannot cover the displays. There the controls are in the window.
 
@@ -216,7 +217,8 @@ eight measurements per display, and the folder with the raw files (`.ti3`, `.icc
 
 Some meters must find their own zero, capped or on their base, each time Argyll opens them. The
 question comes before placing the meter, once per display. Argyll's zero for a Spyder X lasts 30
-minutes, longer than one display takes.
+minutes. That is enough for a Fast run on one display. If it expires during a longer run, the run
+stops, puts the settings back and says why.
 
 ### Monitor control (DDC)
 

@@ -41,7 +41,7 @@ struct Beside {
 impl Beside {
     fn new(plan: &Plan, rig: &mut dyn Rig) -> Option<Self> {
         let mut control = rig.control(&plan.beside).ok().flatten()?;
-        let before = Snapshot::before_brightness(&mut control).ok()?;
+        let before = Snapshot::without_gains(&mut control).ok()?;
         Some(Self { control, before })
     }
 
@@ -342,6 +342,26 @@ mod tests {
             );
             clean(&plan);
         }
+    }
+
+    #[test]
+    fn the_display_that_looks_right_stays_once_another_is_matched_to_it() {
+        let both = Command::Set(Setting {
+            beside: Some(91),
+            ..setting(0, 0, 40)
+        });
+        let later = Command::Set(Setting {
+            beside: Some(12),
+            ..setting(0, 0, 41)
+        });
+        let commands = [both, Command::Next, later, Command::Keep];
+        let (result, rig, plan) = play_on(FakeRig::three_displays(), "third", 1, &commands);
+        assert_eq!(result.unwrap(), Ending::Kept);
+        assert_eq!([0, 1, 2].map(|i| state(&rig, i).brightness), [91, 40, 41]);
+        let keys = ["SIM-WIDE", "SIM-STANDARD", "SIM-THIRD"];
+        let seen = store::seen_alike(&plan.dirs.data, &keys);
+        assert!(seen.len() == 2 && seen.values().all(|p| p.beside_state.brightness == 91));
+        clean(&plan);
     }
 
     #[test]

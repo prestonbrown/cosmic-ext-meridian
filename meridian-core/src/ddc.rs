@@ -121,7 +121,7 @@ impl PanelState {
         ctrl: &mut impl MonitorControl,
         save: &mut dyn FnMut(&Snapshot) -> Result<(), DdcError>,
     ) -> Result<(), DdcError> {
-        let before = Snapshot::before_brightness(ctrl)?;
+        let before = Snapshot::without_gains(ctrl)?;
         save(&before)?;
         if !select(ctrl, self.preset)? {
             return Err(DdcError::NotAccepted);
@@ -130,7 +130,7 @@ impl PanelState {
             // Where gain writes land must be known before the first one.
             ctrl.set(Vcp::Preset, before.original.preset)?;
             ctrl.settle();
-            let snapshot = Snapshot::capture(ctrl, save)?;
+            let snapshot = Snapshot::capture_in(ctrl, Some(self.preset), save)?;
             if snapshot.adjustable != Some(self.preset) {
                 return Err(DdcError::NotAccepted);
             }
@@ -174,15 +174,20 @@ pub struct Snapshot {
     pub user_slots: Vec<UserSlot>,
     /// The user preset where gain writes land, once that is known.
     pub adjustable: Option<u16>,
+    /// No gain was written since, so none may be written to restore either: the gains a fixed
+    /// preset reports are not its own, and writing them would land in a user preset.
+    #[serde(default)]
+    pub gains_untouched: bool,
 }
 
 impl Snapshot {
-    /// Enough to put the monitor back after only its brightness was changed. Writes nothing.
-    pub fn before_brightness(ctrl: &mut impl MonitorControl) -> Result<Self, DdcError> {
+    /// Enough to put the monitor back as long as no gain is written. Writes nothing.
+    pub fn without_gains(ctrl: &mut impl MonitorControl) -> Result<Self, DdcError> {
         Ok(Self {
             original: PanelState::read(ctrl)?,
             user_slots: Vec::new(),
             adjustable: None,
+            gains_untouched: true,
         })
     }
 
@@ -195,9 +200,21 @@ impl Snapshot {
         ctrl: &mut impl MonitorControl,
         save: &mut dyn FnMut(&Self) -> Result<(), DdcError>,
     ) -> Result<Self, DdcError> {
-        let mut snap = Self::before_brightness(ctrl)?;
+        Self::capture_in(ctrl, None, save)
+    }
+
+    /// Like [`Self::capture`], trying `preferred` first as the preset for adjustment.
+    fn capture_in(
+        ctrl: &mut impl MonitorControl,
+        preferred: Option<u16>,
+        save: &mut dyn FnMut(&Self) -> Result<(), DdcError>,
+    ) -> Result<Self, DdcError> {
+        let mut snap = Self {
+            gains_untouched: false,
+            ..Self::without_gains(ctrl)?
+        };
         save(&snap)?;
-        match snap.find_adjustable(ctrl, save) {
+        match snap.find_adjustable(ctrl, preferred, save) {
             Ok(()) => Ok(snap),
             Err(e) => {
                 let _ = snap.restore(ctrl);
@@ -217,6 +234,7 @@ impl Snapshot {
     fn find_adjustable(
         &mut self,
         ctrl: &mut impl MonitorControl,
+        preferred: Option<u16>,
         save: &mut dyn FnMut(&Self) -> Result<(), DdcError>,
     ) -> Result<(), DdcError> {
         for preset in USER_PRESETS {
@@ -226,11 +244,11 @@ impl Snapshot {
                 self.user_slots.push(UserSlot { preset, gains });
             }
         }
-        let current = self.original.preset;
+        let first = preferred.unwrap_or(self.original.preset);
         let candidate = self
             .user_slots
             .iter()
-            .find(|s| s.preset == current)
+            .find(|s| s.preset == first)
             .or(self.user_slots.first())
             .copied()
             .ok_or(DdcError::NoAdjustablePreset)?;
@@ -277,7 +295,7 @@ impl Snapshot {
         }
         attempt(ctrl.set(Vcp::Preset, self.original.preset));
         // Without user presets, the only gains are the ones every preset shares.
-        if self.user_slots.is_empty() && ctrl.gains().ok() != Some(self.original.gains) {
+        if self.user_slots.is_empty() && !self.gains_untouched && ctrl.gains().ok() != Some(self.original.gains) {
             attempt(ctrl.set_gains(self.original.gains));
         }
         attempt(ctrl.set(Vcp::Brightness, self.original.brightness));
@@ -581,5 +599,91 @@ mod tests {
         ctrl.set(Vcp::GainRed, 90).unwrap();
         ctrl.set(Vcp::Preset, P6500K).unwrap();
         assert_ne!(panel.with(|p| p.state()), before);
+    }
+
+    fn applied(panel: &SimPanel, wanted: PanelState) -> (Result<(), DdcError>, Snapshot) {
+        let mut last = None;
+        let done = wanted.apply(&mut panel.control(), &mut |s| {
+            last = Some(s.clone());
+            Ok(())
+        });
+        (done, last.unwrap())
+    }
+
+    const WANTED: PanelState = PanelState {
+        preset: USER2,
+        brightness: 33,
+        contrast: 60,
+        gains: [80, 81, 82],
+    };
+
+    #[test]
+    fn applied_settings_hold_and_the_saved_copy_undoes_them() {
+        // Gain writes land in User 2 on the first one, and where they are made on the other.
+        for own_gains in [false, true] {
+            for from in [P6500K, USER1, USER2] {
+                let panel = distinct();
+                panel.with(|p| {
+                    p.preset = from;
+                    if own_gains {
+                        p.gain_slot = None;
+                    }
+                });
+                let before = panel.with(|p| p.state());
+                let (done, saved) = applied(&panel, WANTED);
+                assert_eq!(done, Ok(()), "{own_gains} {from:#x}");
+                assert_eq!(PanelState::read(&mut panel.control()).unwrap(), WANTED);
+                saved.restore_confirmed(&mut panel.control()).unwrap();
+                assert_eq!(panel.with(|p| p.state()), before, "{own_gains} {from:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_a_monitor_cannot_hold_are_an_error_and_can_be_undone() {
+        let panel = distinct();
+        let before = panel.with(|p| p.state());
+        // User 1 cannot hold its own gains, the other does not exist.
+        for preset in [USER1, 0x0D] {
+            let (done, saved) = applied(&panel, PanelState { preset, ..WANTED });
+            assert_eq!(done, Err(DdcError::NotAccepted), "{preset:#x}");
+            saved.restore_confirmed(&mut panel.control()).unwrap();
+            assert_eq!(panel.with(|p| p.state()), before);
+        }
+        // A brightness past the end of the control is cut off.
+        let (done, _) = applied(
+            &panel,
+            PanelState {
+                brightness: 130,
+                ..WANTED
+            },
+        );
+        assert_eq!(done, Err(DdcError::NotAccepted));
+    }
+
+    #[test]
+    fn restoring_a_brightness_never_writes_the_gains_a_fixed_preset_reports() {
+        let panel = distinct();
+        panel.with(|p| p.preset = USER1);
+        let before = panel.with(|p| p.state());
+        let mut saved = Snapshot::without_gains(&mut panel.control()).unwrap();
+        panel.control().set(Vcp::Brightness, 5).unwrap();
+        // As after a late answer: what was read is not what the monitor says now.
+        saved.original.gains = [100; 3];
+        saved.restore(&mut panel.control()).unwrap();
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn contrast_and_the_gains_in_use_count_for_the_look() {
+        let change = |f: fn(&mut PanelState)| {
+            let mut s = WANTED;
+            f(&mut s);
+            s
+        };
+        assert!(!WANTED.looks_like(&change(|s| s.contrast = 61)));
+        assert!(!WANTED.looks_like(&change(|s| s.gains[1] = 80)));
+        let fixed = change(|s| s.preset = 1);
+        assert!(fixed.looks_like(&PanelState { gains: [1; 3], ..fixed }));
     }
 }

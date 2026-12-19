@@ -565,7 +565,10 @@ impl Session<'_> {
                 // Within 2% two displays look equally bright.
                 let shared = shared_target(self.plan.target, &capabilities).target;
                 if shared.luminance < target.luminance * 0.98 {
-                    queue.extend(finished.drain(..).map(|f| f.index));
+                    // Before those still to come, which may be aimed at what these reach.
+                    for f in finished.drain(..).rev() {
+                        queue.push_front(f.index);
+                    }
                     self.queued = queue.len();
                     target.luminance = shared.luminance;
                 }
@@ -868,7 +871,8 @@ impl Session<'_> {
             profile: installed,
             meter_type: display.meter_type.clone(),
             patches: total,
-            as_seen: self.looks_alike(&display.key, target).is_some(),
+            // An sRGB mode keeps its own white, so there only the brightness followed.
+            as_seen: preset != Some(SRGB_PRESET) && self.looks_alike(&display.key, target).is_some(),
             matched_with: if self.plan.matching {
                 others.map(|d| d.name.clone()).collect()
             } else {
@@ -894,10 +898,11 @@ impl Session<'_> {
     /// Measures the display against the profile and target of its last calibration.
     fn check(&mut self, index: usize, station: &mut Station, meter: &mut Box<dyn Meter>) -> Result<Finished> {
         let display = &self.plan.displays[index];
-        let last = store::history(&self.plan.dirs.data, &display.key)
-            .into_iter()
-            .rfind(|r| r.kind == Kind::Calibration)
-            .context("this display has not been calibrated yet")?;
+        let state = station.control.as_mut().and_then(|c| PanelState::read(c).ok());
+        let history = store::history(&self.plan.dirs.data, &display.key);
+        let last = store::calibration_for(&history, state.as_ref())
+            .context("this display has not been calibrated yet")?
+            .clone();
         let (white, checked) = self.verify(station, meter, &last.profile)?;
         let (preset, brightness, gains) = settings(station);
         let record = Record {
@@ -995,6 +1000,10 @@ fn white_at(
     let same = PanelState::read(control)?.looks_like(&state);
     let white = if same { Some(meter.read()?) } else { None };
     control.set(Vcp::Contrast, contrast)?;
+    // What follows may leave this preset alone, and then it must hold what it held before.
+    if let Some(slot) = slot.filter(|s| s.preset == state.preset) {
+        control.set_gains(slot.gains)?;
+    }
     Ok(white)
 }
 
@@ -1298,8 +1307,8 @@ mod tests {
         }
     }
 
-    /// Sets both displays, as a match by eye that chose the second one as right would leave them.
-    fn matched_by_eye(rig: &FakeRig, dirs: &Dirs, state: PanelState, beside_state: PanelState) {
+    /// Records a match by eye of display `i` with the second one.
+    fn matched_by_eye(rig: &FakeRig, i: usize, dirs: &Dirs, state: PanelState, beside_state: PanelState) {
         let displays = rig.displays();
         let eye = store::ByEye {
             taken_at: 1,
@@ -1312,7 +1321,7 @@ mod tests {
                 state,
             }),
         };
-        store::add_by_eye(&dirs.data, &displays[0].key, &eye).unwrap();
+        store::add_by_eye(&dirs.data, &displays[i].key, &eye).unwrap();
     }
 
     fn user_2(brightness: u16, gains: [u16; 3]) -> PanelState {
@@ -1344,7 +1353,8 @@ mod tests {
             let mut p = plan(&rig, Goal::Vivid, dirs(name));
             p.target.luminance = target;
             let beside = user_2(50, [100, 99, 100]);
-            matched_by_eye(&rig, &p.dirs, state, beside);
+            rig.panel(0).with(|m| m.contrast = 64);
+            matched_by_eye(&rig, 0, &p.dirs, state, beside);
             let stood = [white_when(&rig, 0, state), white_when(&rig, 1, beside)];
             let displays = p.displays.clone();
             let run = play(rig, p, Command::Keep, None);
@@ -1360,7 +1370,7 @@ mod tests {
             } else {
                 assert!(now[1].y < target * 0.95, "{name}: {now:?}");
             }
-            assert_eq!(run.rig.panel(0).with(|m| m.contrast), 75);
+            assert_eq!(run.rig.panel(0).with(|m| m.contrast), 64);
             for (d, as_seen) in displays.iter().zip([true, false]) {
                 let h = store::history(&run.dirs.data, &d.key);
                 assert_eq!(h[0].as_seen, as_seen);
@@ -1372,11 +1382,55 @@ mod tests {
     }
 
     #[test]
+    fn a_dim_display_among_three_matched_by_eye_brings_the_others_down() {
+        let rig = FakeRig::three_displays();
+        rig.panel(0).with(|m| {
+            for p in &mut m.primaries {
+                *p = Xyz::new(p.x * 0.4, p.y * 0.4, p.z * 0.4);
+            }
+        });
+        let p = plan(&rig, Goal::Vivid, dirs("seen-three"));
+        let (beside, dim, third) = (
+            user_2(20, [100, 99, 100]),
+            user_2(90, [100, 95, 90]),
+            user_2(60, [95, 100, 90]),
+        );
+        matched_by_eye(&rig, 0, &p.dirs, dim, beside);
+        matched_by_eye(&rig, 2, &p.dirs, third, beside);
+        let stood = [dim, beside, third];
+        let stood = [0, 1, 2].map(|i| white_when(&rig, i, stood[i]));
+        let run = play(rig, p, Command::Keep, None);
+        assert_eq!(*run.result.as_ref().unwrap(), Ending::Kept);
+        let now = [0, 1, 2].map(|i| run.rig.panel(i).with(|m| m.white()));
+        for i in [0, 2] {
+            let change = (now[i].y / now[1].y) / (stood[i].y / stood[1].y);
+            assert!((change - 1.0).abs() < 0.04, "{i}: {now:?} {stood:?}");
+        }
+        assert!(now[1].y < 155.0, "{now:?}");
+    }
+
+    #[test]
+    fn a_match_by_eye_leaves_no_gains_behind_in_the_srgb_mode() {
+        let rig = FakeRig::two_displays();
+        rig.panel(0).with(|m| m.user_gains.insert(0x0C, [88, 77, 66]));
+        let gains = rig.panel(0).with(|m| m.user_gains.clone());
+        let p = plan(&rig, Goal::Accurate, dirs("seen-srgb"));
+        matched_by_eye(&rig, 0, &p.dirs, user_2(60, [100, 90, 80]), user_2(50, [100, 99, 100]));
+        let wide = p.displays[0].key.clone();
+        let run = play(rig, p, Command::Keep, None);
+        assert_eq!(*run.result.as_ref().unwrap(), Ending::Kept);
+        assert_eq!(run.rig.panel(0).with(|m| m.preset), SRGB_PRESET);
+        assert_eq!(run.rig.panel(0).with(|m| m.user_gains.clone()), gains);
+        // Its white could not follow, so nothing may say that it did.
+        assert!(!store::history(&run.dirs.data, &wide)[0].as_seen);
+    }
+
+    #[test]
     fn a_match_by_eye_is_left_alone_when_it_is_not_wanted() {
         let rig = FakeRig::two_displays();
         let mut p = plan(&rig, Goal::Vivid, dirs("unseen"));
         p.as_seen = false;
-        matched_by_eye(&rig, &p.dirs, user_2(60, [100, 90, 80]), user_2(50, [100, 99, 100]));
+        matched_by_eye(&rig, 0, &p.dirs, user_2(60, [100, 90, 80]), user_2(50, [100, 99, 100]));
         let run = play(rig, p, Command::Keep, None);
         let [a, b] = [0, 1].map(|i| run.rig.panel(i).with(|m| m.white()));
         assert!(a.chromaticity().delta_uv(b.chromaticity()) < 0.004, "{a:?} {b:?}");

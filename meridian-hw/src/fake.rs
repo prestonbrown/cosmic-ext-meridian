@@ -71,6 +71,14 @@ impl FakeRig {
         }
     }
 
+    /// The same two with another standard display.
+    pub fn three_displays() -> Self {
+        let mut rig = Self::two_displays();
+        let third = Self::two_displays().panels.remove(1).2;
+        rig.panels.push(("SIM-THIRD".into(), "Third display".into(), third));
+        rig
+    }
+
     pub fn displays(&self) -> Vec<DisplayPlan> {
         self.panels
             .iter()

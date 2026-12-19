@@ -217,7 +217,8 @@ pub fn find_displays(demo: bool) -> Vec<DisplayPlan> {
         return found;
     }
     let desk = patch::desk();
-    let mut found: Vec<DisplayPlan> = monitor::displays().iter().map(DisplayPlan::from).collect();
+    let connected = with_monitors(false, monitor::displays);
+    let mut found: Vec<DisplayPlan> = connected.iter().map(DisplayPlan::from).collect();
     for d in &mut found {
         d.desk = desk.iter().find(|(name, _)| *name == d.connector).map(|(_, at)| *at);
     }

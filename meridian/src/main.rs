@@ -811,6 +811,14 @@ impl cosmic::Application for App {
                 if states.is_empty() {
                     self.notice = Some("No display could be read, so there is nothing to save.".into());
                 } else if let Some(dirs) = &self.dirs {
+                    let silent = self.displays.iter().filter(|d| !states.contains_key(&d.plan.key));
+                    let silent: Vec<String> = silent.map(|d| d.plan.sized_name()).collect();
+                    self.notice = (!silent.is_empty()).then(|| {
+                        format!(
+                            "{} did not answer, so its settings were not saved.",
+                            silent.join(" and ")
+                        )
+                    });
                     let added = setup::add(&dirs.data, Setup::new(&name, states.clone()));
                     if added.is_ok() {
                         self.setup_name.clear();

@@ -3,10 +3,10 @@
 use meridian_core::color::{Chromaticity, Xyz};
 use meridian_core::ddc::{PanelState, is_user_preset};
 use meridian_core::gamut::{self, Triangle};
-use meridian_core::goal::{Gamut, Goal, Target};
+use meridian_core::goal::{Goal, Target};
 use meridian_hw::session::{DisplayPlan, SRGB_PRESET, balance};
 use meridian_hw::setup::Setup;
-use meridian_hw::store::{ByEye, Kind, Record};
+use meridian_hw::store::{self, ByEye, Kind, Record};
 
 pub const GOALS: [&str; 4] = ["Vivid", "Accurate", "Photo editing", "Print matching"];
 
@@ -69,8 +69,17 @@ pub struct Standing<'a> {
 /// The state of a display, from its history (oldest first), its last match by eye and how it
 /// is set. True when it was measured and can be relied on.
 pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -> (bool, String) {
-    let calibration = history.iter().rfind(|r| r.kind == Kind::Calibration);
-    let eye = eye.filter(|e| calibration.is_none_or(|c| e.taken_at >= c.taken_at));
+    let calibration = store::calibration_for(history, is.state);
+    // After a later match by eye or in a setup, the monitor can be back as it was measured.
+    let stands = calibration.is_some_and(|c| is.state.is_some_and(|s| c.stands(s)));
+    let newest = store::calibration_for(history, None);
+    let eye = eye.filter(|e| !stands && newest.is_none_or(|c| e.taken_at >= c.taken_at));
+    let eye = eye.filter(|e| {
+        is.state.is_none_or(|s| {
+            let gains_hold = !is_user_preset(s.preset) || e.gains.is_none_or(|g| g == s.gains);
+            e.brightness == s.brightness && gains_hold
+        })
+    });
     let by_eye = eye.map(|e| {
         let when = age(now.saturating_sub(e.taken_at));
         match &e.beside {
@@ -78,26 +87,17 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
             None => format!("brightness set by eye, {when}"),
         }
     });
-    // Moved since these were recorded, as far as the monitor can tell.
-    let moved = |brightness: Option<u16>, gains: Option<[u16; 3]>| {
-        is.state.is_some_and(|s| {
-            brightness.is_some_and(|b| b != s.brightness)
-                || (is_user_preset(s.preset) && gains.is_some_and(|g| g != s.gains))
-        })
-    };
     let Some(calibration) = calibration else {
-        let text = match (is.setup, eye) {
+        let text = match (is.setup, by_eye) {
             (Some(setup), _) => format!("Not calibrated, set to “{setup}”"),
-            (None, Some(e)) if !moved(Some(e.brightness), e.gains) => {
-                format!("Not calibrated, {}", by_eye.unwrap_or_default())
-            }
-            _ => "Not calibrated yet".into(),
+            (None, Some(matched)) => format!("Not calibrated, {matched}"),
+            (None, None) => "Not calibrated yet".into(),
         };
         return (false, text);
     };
     let calibrated = format!("Calibrated {}", age(now.saturating_sub(calibration.taken_at)));
-    if let Some(state) = is.state {
-        if !in_mode(calibration, state) {
+    if let Some(state) = is.state.filter(|_| !stands) {
+        if !calibration.in_mode(state) {
             return (
                 false,
                 format!("{calibrated}, but the monitor is now in another color mode"),
@@ -106,22 +106,20 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
         if let Some(setup) = is.setup {
             return (true, format!("{calibrated}, now set to “{setup}”"));
         }
-        let (brightness, gains) = match eye {
-            Some(e) => (Some(e.brightness), e.gains),
-            None => (calibration.brightness, calibration.gains),
-        };
-        if moved(brightness, gains) {
+        if by_eye.is_none() {
             return (
                 false,
                 format!("{calibrated}, but the monitor's settings have changed since"),
             );
         }
     }
-    // The user moved it on purpose, so a later check finding it moved says nothing.
     if let Some(matched) = by_eye {
         return (true, format!("{calibrated}, then {matched}"));
     }
-    if let Some(check) = history.last().filter(|r| r.kind == Kind::Check) {
+    // A check made with other settings says nothing about these.
+    let same = |r: &Record| (r.brightness, r.gains) == (calibration.brightness, calibration.gains);
+    let mut checks = history.iter().rev().filter(|r| r.kind == Kind::Check);
+    if let Some(check) = checks.find(|r| r.taken_at >= calibration.taken_at && same(r)) {
         let checked = age(now.saturating_sub(check.taken_at));
         return if holds(check, calibration) {
             (true, format!("{calibrated}, still accurate when checked {checked}"))
@@ -135,15 +133,6 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
             let how = if calibration.as_seen { " as you saw it" } else { "" };
             (true, format!("{calibrated}, matched with {}{how}", names.join(" and ")))
         }
-    }
-}
-
-/// Whether the monitor is in the color mode it was calibrated in.
-fn in_mode(calibration: &Record, state: &PanelState) -> bool {
-    match calibration.preset {
-        Some(preset) => preset == state.preset,
-        // A record without it still tells that the display's full range was measured.
-        None => calibration.target.gamut == Gamut::Srgb || state.preset != SRGB_PRESET,
     }
 }
 
@@ -203,6 +192,10 @@ pub fn range_words(shown: &Triangle) -> String {
 
 /// How two calibrated displays compare to the eye.
 pub fn match_words(a: &Record, b: &Record) -> String {
+    if a.as_seen || b.as_seen {
+        return "Set to what looked the same to you when you matched them by eye. The readings differ on purpose."
+            .into();
+    }
     let apart = a.white_point().delta_uv(b.white_point());
     let whites = match apart {
         ..=0.002 => "White looks the same",
@@ -348,7 +341,8 @@ mod tests {
             (&calibration, None, same, true, "ago"),
             (&calibration, None, brighter, false, "settings"),
             (&calibration, Some(&by_eye), brighter, true, "by eye"),
-            (&calibration, Some(&by_eye), same, false, "settings"),
+            (&calibration, Some(&by_eye), same, true, "ago"),
+            (&calibration, Some(&by_eye), other_color, false, "settings"),
             (&calibration, None, other_color, false, "settings"),
             (&calibration, None, srgb, false, "mode"),
             (&older, Some(&by_eye), srgb, false, "mode"),
@@ -382,6 +376,49 @@ mod tests {
     }
 
     #[test]
+    fn each_calibration_and_check_speaks_for_its_own_settings() {
+        let made = |taken_at, kind, preset, brightness| Record {
+            preset: Some(preset),
+            brightness: Some(brightness),
+            gains: Some([97, 91, 100]),
+            ..record(taken_at, kind)
+        };
+        let drifted = |r: Record| Record {
+            white: D50.at_luminance(120.0),
+            ..r
+        };
+        let vivid = made(0, Kind::Calibration, 0x0C, 48);
+        let accurate = made(100, Kind::Calibration, SRGB_PRESET, 60);
+        let state = |preset, brightness| PanelState {
+            preset,
+            brightness,
+            contrast: 75,
+            gains: [97, 91, 100],
+        };
+        let tell = |history: &[Record], state: PanelState| {
+            let is = Standing {
+                state: Some(&state),
+                setup: Some("Day"),
+            };
+            status(history, None, is, 200)
+        };
+        // An earlier calibration holds again once its settings do.
+        let both = [vivid.clone(), accurate.clone()];
+        assert_eq!(tell(&both, state(0x0C, 48)), (true, "Calibrated 3 minutes ago".into()));
+        assert_eq!(
+            tell(&both, state(SRGB_PRESET, 60)),
+            (true, "Calibrated 1 minute ago".into())
+        );
+        // A setup does not hide that the display drifted.
+        let check = drifted(made(150, Kind::Check, 0x0C, 48));
+        let (ok, text) = tell(&[vivid.clone(), accurate.clone(), check], state(0x0C, 48));
+        assert!(!ok && text.starts_with("Drifted"), "{text}");
+        // A check with other settings is not a drift.
+        let elsewhere = drifted(made(150, Kind::Check, 0x0C, 90));
+        assert!(tell(&[vivid, elsewhere], state(0x0C, 48)).0);
+    }
+
+    #[test]
     fn brightness_is_told_against_the_goal() {
         assert_eq!(brightness(160.0, 160.0), "Standard for this goal");
         assert_eq!(brightness(240.0, 160.0), "50% brighter than standard");
@@ -408,6 +445,8 @@ mod tests {
         assert_eq!(match_words(&a, &b), "White looks the same. Brightness is within 5%.");
         b.white = Chromaticity { x: 0.3110, y: 0.3418 }.at_luminance(120.0);
         assert!(match_words(&a, &b).starts_with("White still looks different"));
+        b.as_seen = true;
+        assert!(match_words(&a, &b).contains("by eye"));
     }
 
     #[test]

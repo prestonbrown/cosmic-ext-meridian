@@ -1,17 +1,23 @@
 //! Work that talks to the monitors and the meter, on its own thread.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use meridian_core::adjust::Meter;
+use meridian_core::ddc::MonitorControl;
+use meridian_core::sim::SimMonitor;
 use meridian_hw::eye;
 use meridian_hw::fake::FakeRig;
 use meridian_hw::hardware::HardwareRig;
-use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, put_back, run};
-use meridian_hw::store::{self, Kind};
+use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, Station, put_back, run};
+use meridian_hw::setup::{self, Setup, States};
+use meridian_hw::spotread::Ask;
 use meridian_hw::{monitor, patch, recovery};
 
 /// A running session. Dropping it cancels, and returns once every monitor is put back.
@@ -32,7 +38,7 @@ impl Job {
                 commands,
                 cancel,
             };
-            run(&plan, rig.as_mut(), &ch)
+            with_monitors(demo, || run(&plan, rig.as_mut(), &ch))
         })
     }
 }
@@ -46,7 +52,7 @@ impl Job<eye::Event, eye::Command> {
                 commands,
                 cancel,
             };
-            eye::run(&plan, rig.as_mut(), &ch)
+            with_monitors(demo, || eye::run(&plan, rig.as_mut(), &ch))
         })
     }
 }
@@ -55,7 +61,8 @@ fn rig(demo: bool, dirs: &Dirs, cancel: &Arc<AtomicBool>) -> Box<dyn Rig> {
     if !demo {
         return Box::new(HardwareRig::new(cancel.clone()));
     }
-    let mut fake = FakeRig::two_displays();
+    let mut demo = DemoRig::new(dirs);
+    let fake = &mut demo.fake;
     fake.reading_time = Duration::from_millis(60);
     #[cfg(debug_assertions)]
     {
@@ -66,8 +73,7 @@ fn rig(demo: bool, dirs: &Dirs, cancel: &Arc<AtomicBool>) -> Box<dyn Rig> {
     }
     // Esc on a covered output stops the demo, as it stops a real run.
     fake.cancel_after_scenes(None, cancel.clone());
-    restore_kept(&fake, dirs);
-    Box::new(fake)
+    Box::new(demo)
 }
 
 impl<E: Send + 'static, C: Send + 'static> Job<E, C> {
@@ -121,24 +127,80 @@ impl<E, C> Drop for Job<E, C> {
     }
 }
 
-/// Sets the simulated monitors as their last kept calibration left them.
-fn restore_kept(fake: &FakeRig, dirs: &Dirs) {
-    const USER_2: u16 = 0x0C;
-    for (i, display) in fake.displays().iter().enumerate() {
-        let history = store::history(&dirs.data, &display.key);
-        let kept = history.iter().rfind(|r| r.kind == Kind::Calibration);
-        let eye = store::by_eye(&dirs.data, &display.key);
-        let eye = eye.filter(|e| kept.is_none_or(|r| e.taken_at >= r.taken_at));
-        let measured = kept.and_then(|r| r.brightness.zip(r.gains));
-        let moved = eye.and_then(|e| Some((e.brightness, e.gains?)));
-        if let Some((brightness, gains)) = moved.or(measured) {
-            fake.panel(i).with(|m| {
-                m.preset = USER_2;
-                m.user_gains.insert(USER_2, gains);
-                m.brightness = brightness;
-            });
+/// The simulated monitors, which stay as a job left them until the app ends. By data folder
+/// and display.
+static SIMULATED: Mutex<BTreeMap<(PathBuf, String), SimMonitor>> = Mutex::new(BTreeMap::new());
+
+struct DemoRig {
+    fake: FakeRig,
+    data: PathBuf,
+}
+
+impl DemoRig {
+    fn new(dirs: &Dirs) -> Self {
+        let demo = Self {
+            fake: FakeRig::two_displays(),
+            data: dirs.data.clone(),
+        };
+        demo.each(|kept, monitor| {
+            if let Some(kept) = kept {
+                *monitor = kept.clone();
+            }
+        });
+        demo
+    }
+
+    fn each(&self, mut f: impl FnMut(&mut Option<SimMonitor>, &mut SimMonitor)) {
+        let mut all = SIMULATED.lock().unwrap_or_else(PoisonError::into_inner);
+        for (i, d) in self.fake.displays().into_iter().enumerate() {
+            let key = (self.data.clone(), d.key);
+            let mut kept = all.remove(&key);
+            self.fake.panel(i).with(|m| f(&mut kept, m));
+            if let Some(kept) = kept {
+                all.insert(key, kept);
+            }
         }
     }
+}
+
+impl Drop for DemoRig {
+    fn drop(&mut self) {
+        self.each(|kept, monitor| *kept = Some(monitor.clone()));
+    }
+}
+
+impl Rig for DemoRig {
+    fn open(&mut self, display: &DisplayPlan) -> Result<Station> {
+        self.fake.open(display)
+    }
+
+    fn control(&mut self, display: &DisplayPlan) -> Result<Option<Box<dyn MonitorControl>>> {
+        self.fake.control(display)
+    }
+
+    fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>> {
+        self.fake.meter(display, ask)
+    }
+}
+
+/// How the displays are set now.
+pub fn states(displays: &[DisplayPlan], demo: bool, dirs: &Dirs) -> States {
+    with_monitors(demo, || {
+        setup::read(rig(demo, dirs, &Arc::default()).as_mut(), displays)
+    })
+}
+
+pub fn use_setup(setup: &Setup, displays: &[DisplayPlan], demo: bool, dirs: &Dirs) -> Result<()> {
+    with_monitors(demo, || {
+        setup::apply(setup, rig(demo, dirs, &Arc::default()).as_mut(), displays, dirs)
+    })
+}
+
+/// One job at a time talks to the real monitors.
+fn with_monitors<T>(demo: bool, work: impl FnOnce() -> T) -> T {
+    static MONITORS: Mutex<()> = Mutex::new(());
+    let _held = (!demo).then(|| MONITORS.lock().unwrap_or_else(PoisonError::into_inner));
+    work()
 }
 
 pub fn find_displays(demo: bool) -> Vec<DisplayPlan> {
@@ -171,7 +233,9 @@ pub fn left_changed(displays: &[DisplayPlan], dirs: &Dirs) -> Vec<DisplayPlan> {
 }
 
 pub fn recover(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
-    recover_with(&mut HardwareRig::new(Arc::default()), displays, dirs)
+    with_monitors(false, || {
+        recover_with(&mut HardwareRig::new(Arc::default()), displays, dirs)
+    })
 }
 
 /// Tries every display, so one that fails does not keep another from its settings.
@@ -198,7 +262,7 @@ pub fn keep_current(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_core::ddc::{DdcError, MonitorControl, Snapshot, Vcp};
+    use meridian_core::ddc::{DdcError, Snapshot, Vcp};
 
     #[test]
     fn one_display_that_cannot_be_restored_does_not_hold_up_the_other() {

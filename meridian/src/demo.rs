@@ -68,8 +68,11 @@ impl Script {
             "both" => Message::Eye(Press::Both(90)),
             "same" => Message::Eye(Press::Keep),
             "different" => Message::Eye(Press::Undo),
+            "save" => Message::SaveSetup,
+            "use" => Message::UseSetup(0),
             "recover" => Message::Recover,
             "accept" => Message::KeepCurrent,
+            name if name.starts_with("name:") => Message::SetupName(name[5..].into()),
             goal => Message::Goal(
                 ["vivid", "accurate", "photo", "print"]
                     .iter()

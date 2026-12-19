@@ -25,6 +25,7 @@ use meridian_core::goal::{Gamut, Goal};
 use meridian_hw::monitor;
 use meridian_hw::progress::Progress;
 use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step, Trouble};
+use meridian_hw::setup::{self, Setup, States};
 use meridian_hw::spotread::{self, MeterInfo};
 use meridian_hw::store::{self, ByEye, Kind, Record};
 
@@ -89,6 +90,16 @@ enum Message {
     Imported(Option<Result<(), String>>),
     OpenFiles(usize),
     Dismiss,
+    /// The window got the keyboard. The monitors may have been changed meanwhile.
+    Focused,
+    States(States),
+    SetupName(String),
+    SaveSetup,
+    /// The settings to save under a name.
+    SetupRead(String, States),
+    UseSetup(usize),
+    SetupUsed(Result<(), String>),
+    RemoveSetup(usize),
 }
 
 enum Page {
@@ -130,6 +141,14 @@ struct App {
     /// The outputs in use when displays were last looked up.
     outputs: Vec<(String, Vec<u8>)>,
     wl_outputs: Vec<(WlOutput, String)>,
+    /// How the monitors were set when last read.
+    states: States,
+    /// They may be set differently by now.
+    stale: bool,
+    setups: Vec<Setup>,
+    setup_name: String,
+    /// A setup is being read or put in place.
+    switching: bool,
     /// When the meter was last asked for, and whether the answer is still to come.
     asked_for_meter: Option<(Instant, bool)>,
     started: Instant,
@@ -194,6 +213,43 @@ impl App {
                 d.history = store::history(&dirs.data, &d.plan.key);
                 d.by_eye = store::by_eye(&dirs.data, &d.plan.key);
             }
+            match setup::load(&dirs.data) {
+                Ok(all) => self.setups = all,
+                Err(e) => self.notice = Some(format!("Your setups could not be read: {e}")),
+            }
+            self.stale = true;
+        }
+    }
+
+    /// Reads how the monitors are set, for `then`.
+    fn read_states(&self, then: impl FnOnce(States) -> Message + Send + 'static) -> Task<Message> {
+        let Some(dirs) = self.dirs.clone() else {
+            return Task::none();
+        };
+        let (plans, demo) = (self.plans(), self.demo);
+        cosmic::task::future(async move {
+            let read = tokio::task::spawn_blocking(move || job::states(&plans, demo, &dirs)).await;
+            then(read.unwrap_or_default())
+        })
+    }
+
+    fn plans(&self) -> Vec<DisplayPlan> {
+        self.displays.iter().map(|d| d.plan.clone()).collect()
+    }
+
+    fn status(&self, d: &Found) -> (bool, String) {
+        let mut here = self.setups.iter().filter(|s| s.displays.contains_key(&d.plan.key));
+        let is = words::Standing {
+            state: self.states.get(&d.plan.key),
+            setup: here.find(|s| s.in_use(&self.states)).map(|s| s.name.as_str()),
+        };
+        words::status(&d.history, d.by_eye.as_ref(), is, now())
+    }
+
+    fn change_setups(&mut self, changed: std::io::Result<Vec<Setup>>) {
+        match changed {
+            Ok(all) => self.setups = all,
+            Err(e) => self.notice = Some(format!("Your setups could not be saved: {e}")),
         }
     }
 
@@ -291,7 +347,7 @@ impl App {
 
     fn compare(&mut self, beside: usize) {
         let Some(dirs) = self.dirs.clone() else { return };
-        let mut moving: Vec<DisplayPlan> = self.displays.iter().map(|d| d.plan.clone()).collect();
+        let mut moving = self.plans();
         if beside >= moving.len() {
             return;
         }
@@ -332,8 +388,7 @@ impl App {
 
     fn look_for_left_changed(&mut self) {
         if let Some(dirs) = &self.dirs {
-            let plans: Vec<DisplayPlan> = self.displays.iter().map(|d| d.plan.clone()).collect();
-            self.left_changed = job::left_changed(&plans, dirs);
+            self.left_changed = job::left_changed(&self.plans(), dirs);
         }
     }
 
@@ -446,6 +501,11 @@ impl cosmic::Application for App {
             recovery_failed: false,
             outputs: monitor::connected(),
             wl_outputs: Vec::new(),
+            states: States::new(),
+            stale: false,
+            setups: Vec::new(),
+            setup_name: String::new(),
+            switching: false,
             asked_for_meter: None,
             started: Instant::now(),
             expert: false,
@@ -495,6 +555,7 @@ impl cosmic::Application for App {
                 };
                 Some(Message::Output(output, name))
             }
+            event::Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::Focused),
             _ => None,
         });
         Subscription::batch([
@@ -635,7 +696,7 @@ impl cosmic::Application for App {
                 if let Some(next) = self.script.next(
                     match &self.page {
                         Page::Comparing(c) => !c.is_ready(),
-                        _ => self.job.is_some(),
+                        _ => self.job.is_some() || self.switching || !self.looked,
                     },
                     matches!(
                         &self.page,
@@ -648,7 +709,13 @@ impl cosmic::Application for App {
                 ) {
                     return covers.chain(self.update(next));
                 }
-                if self.demo || self.is_working() || self.recovering {
+                if self.is_working() || self.recovering || self.switching {
+                    return covers;
+                }
+                if std::mem::take(&mut self.stale) {
+                    return covers.chain(self.read_states(Message::States));
+                }
+                if self.demo {
                     return covers;
                 }
                 let outputs = monitor::connected();
@@ -716,6 +783,54 @@ impl cosmic::Application for App {
                     if let Err(e) = opened {
                         self.notice = Some(format!("The folder could not be opened: {e}"));
                     }
+                }
+            }
+            Message::Focused => self.stale = true,
+            Message::States(states) => self.states = states,
+            Message::SetupName(name) => self.setup_name = name,
+            Message::SaveSetup => {
+                let name = self.setup_name.trim().to_string();
+                if !name.is_empty() && self.busy().is_none() {
+                    self.switching = true;
+                    return self.read_states(|states| Message::SetupRead(name, states));
+                }
+            }
+            Message::SetupRead(name, states) => {
+                self.switching = false;
+                if states.is_empty() {
+                    self.notice = Some("No display could be read, so there is nothing to save.".into());
+                } else if let Some(dirs) = &self.dirs {
+                    let added = setup::add(&dirs.data, Setup::new(&name, states.clone()));
+                    if added.is_ok() {
+                        self.setup_name.clear();
+                    }
+                    self.change_setups(added);
+                    self.states = states;
+                }
+            }
+            Message::UseSetup(index) => {
+                if let (Some(setup), Some(dirs), None) = (self.setups.get(index), &self.dirs, self.busy()) {
+                    let (setup, dirs, plans, demo) = (setup.clone(), dirs.clone(), self.plans(), self.demo);
+                    self.switching = true;
+                    self.notice = None;
+                    return cosmic::task::future(async move {
+                        let done = tokio::task::spawn_blocking(move || {
+                            job::use_setup(&setup, &plans, demo, &dirs).map_err(|e| format!("{e:#}"))
+                        });
+                        Message::SetupUsed(done.await.unwrap_or_else(|e| Err(e.to_string())))
+                    });
+                }
+            }
+            Message::SetupUsed(result) => {
+                self.switching = false;
+                self.stale = true;
+                self.notice = result.err().map(|e| format!("The setup could not be used: {e}"));
+                self.look_for_left_changed();
+            }
+            Message::RemoveSetup(index) => {
+                if let (Some(setup), Some(dirs)) = (self.setups.get(index), &self.dirs) {
+                    let left = setup::remove(&dirs.data, &setup.name);
+                    self.change_setups(left);
                 }
             }
             Message::Dismiss => {
@@ -825,6 +940,9 @@ impl App {
         if self.recovering {
             return Some("Putting your settings back…");
         }
+        if self.switching {
+            return Some("Setting up the displays…");
+        }
         (!self.left_changed.is_empty()).then_some("Put your settings back first.")
     }
 
@@ -878,6 +996,9 @@ impl App {
         }
         page.push(self.goal_section());
         page.push(self.displays_section());
+        if !self.states.is_empty() {
+            page.push(self.setups_section());
+        }
         page.push(self.calibrate_row());
         let label = if self.expert {
             "Hide expert details"
@@ -903,7 +1024,7 @@ impl App {
                 art::Monitor {
                     desk: d.plan.desk,
                     screen: if this { screen } else { art::Screen::Picture },
-                    badge: match words::status(&d.history, d.by_eye.as_ref(), now()) {
+                    badge: match self.status(d) {
                         _ if on.is_some() => None,
                         (true, _) => Some(art::Badge::Good),
                         (false, _) if d.history.is_empty() => None,
@@ -981,7 +1102,7 @@ impl App {
         let ready = self.blocked().is_none();
         let together = self.settings.matching && self.displays.len() > 1;
         for (i, d) in self.displays.iter().enumerate() {
-            let (good, status) = words::status(&d.history, d.by_eye.as_ref(), now());
+            let (good, status) = self.status(d);
             let mut buttons: Vec<Element<'_, Message>> = Vec::new();
             if good {
                 buttons.push(
@@ -1040,6 +1161,57 @@ impl App {
             section = section.add(widget::column::with_children(lines).spacing(4));
         }
         section.into()
+    }
+
+    /// Monitor settings to go back to with one press.
+    fn setups_section(&self) -> Element<'_, Message> {
+        let idle = self.busy().is_none();
+        let mut section = ui::section().title("Setups");
+        let plans: Vec<&DisplayPlan> = self.displays.iter().map(|d| &d.plan).collect();
+        for (i, setup) in self.setups.iter().enumerate() {
+            let this = if setup.in_use(&self.states) {
+                widget::text::body("In use").into()
+            } else {
+                let choose = widget::button::standard("Use");
+                choose.on_press_maybe(idle.then_some(Message::UseSetup(i))).into()
+            };
+            let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"));
+            let remove = widget::tooltip(
+                remove.on_press_maybe(idle.then_some(Message::RemoveSetup(i))),
+                widget::text::body("Delete this setup"),
+                widget::tooltip::Position::Top,
+            );
+            let controls = widget::row::with_children(vec![this, remove.into()])
+                .spacing(8)
+                .align_y(Alignment::Center);
+            section = section.add(
+                ui::item::builder(setup.name.as_str())
+                    .description(words::setup(setup, &plans))
+                    .control(controls),
+            );
+        }
+        let name = self.setup_name.trim();
+        let save = if self.setups.iter().any(|s| s.name == name) {
+            "Replace"
+        } else {
+            "Save"
+        };
+        let ready = idle && !name.is_empty();
+        let controls = widget::row::with_children(vec![
+            widget::text_input("Name", self.setup_name.as_str())
+                .on_input(Message::SetupName)
+                .on_submit_maybe(ready.then_some(|_| Message::SaveSetup))
+                .width(Length::Fixed(150.0))
+                .into(),
+            widget::button::standard(save)
+                .on_press_maybe(ready.then_some(Message::SaveSetup))
+                .into(),
+        ]);
+        let now = ui::item::builder("Save how the displays are set now")
+            .description("Brightness and color, to come back to later");
+        section
+            .add(now.control(controls.spacing(8).align_y(Alignment::Center)))
+            .into()
     }
 
     fn calibrate_row(&self) -> Element<'_, Message> {

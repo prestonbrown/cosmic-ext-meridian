@@ -56,7 +56,9 @@ pub struct Record {
     /// Full red, green and blue as measured.
     #[serde(default)]
     pub primaries: Option<[Xyz; 3]>,
-    /// The brightness and gain settings, on monitors Meridian can control.
+    /// The color preset, brightness and gain settings, on monitors Meridian can control.
+    #[serde(default)]
+    pub preset: Option<u16>,
     pub brightness: Option<u16>,
     pub gains: Option<[u16; 3]>,
     pub profile: PathBuf,
@@ -158,6 +160,7 @@ pub(crate) fn sample(taken_at: u64, kind: Kind) -> Record {
         },
         checked: Vec::new(),
         primaries: None,
+        preset: Some(0x0C),
         brightness: Some(40),
         gains: Some([100, 94, 99]),
         profile: "/tmp/x.icc".into(),

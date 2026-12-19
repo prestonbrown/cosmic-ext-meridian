@@ -26,7 +26,7 @@ use crate::store::{Accuracy, Checked, Kind, Record};
 use crate::{recovery, store};
 
 /// The MCCS color preset for sRGB.
-pub(crate) const SRGB_PRESET: u16 = 0x01;
+pub const SRGB_PRESET: u16 = 0x01;
 /// Less light than this on a white patch means the meter is not on it.
 const LIT: f64 = 5.0;
 
@@ -303,8 +303,24 @@ pub(crate) fn capture(
     if PanelState::read(control).is_err() {
         return Ok(None);
     }
+    match keep_safe(index, display, dir, snapshots, |save| Snapshot::capture(control, save)) {
+        Ok(snapshot) => Ok(snapshot.slot()),
+        Err(DdcError::NoAdjustablePreset) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Runs `work`, which changes the monitor, with a `save` that keeps each snapshot it gets on
+/// disk, and the last one in `snapshots`.
+pub(crate) fn keep_safe<T>(
+    index: usize,
+    display: &DisplayPlan,
+    dir: &Path,
+    snapshots: &mut Vec<(usize, Snapshot)>,
+    work: impl FnOnce(&mut dyn FnMut(&Snapshot) -> Result<(), DdcError>) -> Result<T, DdcError>,
+) -> Result<T, DdcError> {
     let mut latest = None;
-    let captured = Snapshot::capture(control, &mut |s| {
+    let done = work(&mut |s| {
         let saved = recovery::save(dir, display, s).map_err(|e| DdcError::NotSaved(e.to_string()));
         // Once a first copy is on disk, the monitor may be changing.
         if saved.is_ok() || latest.is_some() {
@@ -315,11 +331,7 @@ pub(crate) fn capture(
     if let Some(snapshot) = latest {
         snapshots.push((index, snapshot));
     }
-    match captured {
-        Ok(snapshot) => Ok(snapshot.slot()),
-        Err(DdcError::NoAdjustablePreset) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    done
 }
 
 /// Restores a monitor and forgets the snapshot, once the monitor confirms it.
@@ -771,7 +783,7 @@ impl Session<'_> {
             .join(format!("meridian-{}-{taken_at}.icc", display.key));
         let (_, checked) = self.verify(station, meter, &profile)?;
 
-        let (brightness, gains) = settings(station);
+        let (preset, brightness, gains) = settings(station);
         let others = self.plan.displays.iter().filter(|d| d.key != display.key);
         let record = Record {
             taken_at,
@@ -784,6 +796,7 @@ impl Session<'_> {
             accuracy: accuracy(&checked),
             checked,
             primaries: primaries(&samples),
+            preset,
             brightness,
             gains,
             profile: installed,
@@ -819,7 +832,7 @@ impl Session<'_> {
             .rfind(|r| r.kind == Kind::Calibration)
             .context("this display has not been calibrated yet")?;
         let (white, checked) = self.verify(station, meter, &last.profile)?;
-        let (brightness, gains) = settings(station);
+        let (preset, brightness, gains) = settings(station);
         let record = Record {
             taken_at: now(),
             kind: Kind::Check,
@@ -830,6 +843,7 @@ impl Session<'_> {
             checked,
             // A check does not measure them, and they may have drifted.
             primaries: None,
+            preset,
             brightness,
             gains,
             meter_type: display.meter_type.clone(),
@@ -909,11 +923,11 @@ fn install(from: &Path, to: &Path, added: &mut Vec<PathBuf>) -> std::io::Result<
     Ok(())
 }
 
-/// The brightness and gains a display is set to, where it can tell.
-fn settings(station: &mut Station) -> (Option<u16>, Option<[u16; 3]>) {
+/// The preset, brightness and gains a display is set to, where it can tell.
+fn settings(station: &mut Station) -> (Option<u16>, Option<u16>, Option<[u16; 3]>) {
     match station.control.as_mut() {
-        Some(c) => (c.get(Vcp::Brightness).ok(), c.gains().ok()),
-        None => (None, None),
+        Some(c) => (c.get(Vcp::Preset).ok(), c.get(Vcp::Brightness).ok(), c.gains().ok()),
+        None => (None, None, None),
     }
 }
 

@@ -10,6 +10,7 @@ pub mod patch;
 pub mod progress;
 pub mod recovery;
 pub mod session;
+pub mod setup;
 pub mod spotread;
 pub mod store;
 pub mod window;

@@ -53,6 +53,8 @@ pub enum DdcError {
     NotSaved(String),
     #[error("the monitor did not accept its earlier settings")]
     NotRestored,
+    #[error("the monitor did not accept the new settings")]
+    NotAccepted,
 }
 
 pub trait MonitorControl {
@@ -102,6 +104,46 @@ impl PanelState {
             contrast: ctrl.get(Vcp::Contrast)?,
             gains: ctrl.gains()?,
         })
+    }
+
+    /// The same picture on the same monitor. Gains count only in the presets that use them.
+    pub fn looks_like(&self, other: &Self) -> bool {
+        self.preset == other.preset
+            && self.brightness == other.brightness
+            && self.contrast == other.contrast
+            && (!is_user_preset(self.preset) || self.gains == other.gains)
+    }
+
+    /// Sets the monitor like this. `save` works as in [`Snapshot::capture`]: the last copy it
+    /// got is enough to put the monitor back, also after an error.
+    pub fn apply(
+        &self,
+        ctrl: &mut impl MonitorControl,
+        save: &mut dyn FnMut(&Snapshot) -> Result<(), DdcError>,
+    ) -> Result<(), DdcError> {
+        let before = Snapshot::before_brightness(ctrl)?;
+        save(&before)?;
+        if !select(ctrl, self.preset)? {
+            return Err(DdcError::NotAccepted);
+        }
+        if is_user_preset(self.preset) && ctrl.gains()? != self.gains {
+            // Where gain writes land must be known before the first one.
+            ctrl.set(Vcp::Preset, before.original.preset)?;
+            ctrl.settle();
+            let snapshot = Snapshot::capture(ctrl, save)?;
+            if snapshot.adjustable != Some(self.preset) {
+                return Err(DdcError::NotAccepted);
+            }
+            ctrl.set_gains(self.gains)?;
+            ctrl.settle();
+        }
+        ctrl.set(Vcp::Brightness, self.brightness)?;
+        ctrl.set(Vcp::Contrast, self.contrast)?;
+        if Self::read(ctrl)?.looks_like(self) {
+            Ok(())
+        } else {
+            Err(DdcError::NotAccepted)
+        }
     }
 }
 

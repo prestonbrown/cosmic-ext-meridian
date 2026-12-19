@@ -10,7 +10,7 @@ use meridian_core::ddc::MonitorControl;
 use crate::monitor::{Display, displays};
 use crate::patch::{PatchScreen, Scene};
 use crate::session::{DisplayPlan, Rig, Screen, Station};
-use crate::spotread::SpotreadMeter;
+use crate::spotread::{Ask, SpotreadMeter};
 
 /// White LED, the most common backlight.
 pub const DEFAULT_METER_TYPE: &str = "e";
@@ -56,10 +56,11 @@ impl Rig for HardwareRig {
         Ok(found.control.map(|c| Box::new(c) as Box<dyn MonitorControl>))
     }
 
-    fn meter(&mut self, display: &DisplayPlan) -> Result<Box<dyn Meter>> {
+    fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>> {
         Ok(Box::new(SpotreadMeter::start(
             &display.meter_type,
             self.cancel.clone(),
+            ask,
         )?))
     }
 }

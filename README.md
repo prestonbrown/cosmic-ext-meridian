@@ -8,7 +8,7 @@ Meridian calibrates displays on the COSMIC desktop. It measures each display wit
 
 ## What you need
 
-- A colorimeter that [ArgyllCMS](https://www.argyllcms.com/) supports. Meridian has been tested with a Datacolor Spyder 5.
+- A colorimeter that [ArgyllCMS](https://www.argyllcms.com/) supports over USB. See [Meters](#meters). Without one, you can still match two displays by eye.
 - COSMIC on Wayland.
 - Monitors that accept settings over DDC/CI, if you want Meridian to adjust them for you. Many have a DDC/CI switch in their own menu. For a display without it, such as a laptop panel, Meridian shows you what to change.
 
@@ -31,6 +31,14 @@ Meridian calibrates displays on the COSMIC desktop. It measures each display wit
 **Check** measures a calibrated display again and tells you whether it has drifted.
 
 ![Result](docs/screenshots/review.png)
+
+## Matching by eye
+
+Meters can misread some panels, and two panels that measure the same can still look different. **Match by eye** fills both displays with the same white, gray or photo. You adjust one until it looks like the other. It needs no meter, and it can follow a calibration.
+
+The result is your own judgment. Meridian records it as matched by eye and shows no accuracy for it.
+
+A Flatpak cannot cover the displays, so there you open the same page or photo on both yourself.
 
 ## What changes on the desktop
 
@@ -69,7 +77,16 @@ sudo apt install argyll libwayland-dev libxkbcommon-dev
 cargo build --release
 ```
 
-## Older Spyders
+## Meters
+
+| Meter | State |
+|---|---|
+| Spyder 5 | Tested |
+| Spyder 1 to 4, i1Display Pro, ColorMunki Display and Smile, i1 Display 1 and 2, Huey, DTP92, DTP94, ColorHug, HCFR, EX1 | Should work, not tested |
+| Spyder X and X2, i1 Pro, ColorMunki Photo, i1 Studio | Should work, not tested. These are zeroed before each display, and Meridian tells you how. |
+| Meters on a serial port, such as Klein and JETI | Not supported |
+
+Reports about meters that are not tested are welcome.
 
 The Spyder 4 and 5 need display data from Datacolor's own installer. If it is missing, Meridian shows **Import Spyder data**. Choose the installer file that came with the meter.
 

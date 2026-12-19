@@ -16,6 +16,24 @@ const READY: &str = "any other key to take a reading:";
 /// Printed instead after a reading fails.
 const RETRY: &str = "any other key to retry:";
 
+/// Ends every request to set the meter up for zeroing.
+const ZERO: &str = "or hit Esc or Q to abort";
+/// Printed after a zeroing fails.
+const ZERO_AGAIN: &str = "Hit any key to retry, or Esc or Q to abort:";
+
+/// What a meter needs around it while it finds its own zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Zeroing {
+    /// No light: a cap, a dark surface or its own base.
+    Dark,
+    /// Its white reference tile.
+    Tile,
+    /// Its dial turned to the calibration mark.
+    Dial,
+    /// Anything else, in spotread's own words.
+    Other(String),
+}
+
 /// What spotread has said since the last key was sent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -25,6 +43,27 @@ pub enum Reply {
     Ready(Option<Xyz>),
     /// The reading failed, with spotread's own words.
     Failed(String),
+    /// Waiting for a key once the meter is set up for zeroing.
+    Zero(Zeroing),
+    /// The zeroing failed. A key tries it again.
+    ZeroFailed,
+}
+
+fn zeroing(asked: &str) -> Zeroing {
+    let has = |words: &str| asked.contains(words);
+    if has("cap on the instrument") || has("on light trap") {
+        Zeroing::Dark
+    } else if has("reflective white reference") {
+        Zeroing::Tile
+    } else if has("calibration position") {
+        Zeroing::Dial
+    } else {
+        let lines = asked.lines().map(str::trim);
+        let said: Vec<&str> = lines
+            .filter(|l| !l.is_empty() && !l.contains("hit any key") && !l.contains("Hit any key"))
+            .collect();
+        Zeroing::Other(said.join(" ").trim_end_matches(',').to_string())
+    }
 }
 
 pub fn parse_reply(text: &str) -> Reply {
@@ -37,6 +76,12 @@ pub fn parse_reply(text: &str) -> Reply {
     }
     if text.contains(READY) {
         return Reply::Ready(text.lines().find_map(parse_result));
+    }
+    if text.contains(ZERO_AGAIN) {
+        return Reply::ZeroFailed;
+    }
+    if let Some(end) = text.find(ZERO) {
+        return Reply::Zero(zeroing(&text[..end]));
     }
     Reply::Pending
 }
@@ -94,5 +139,44 @@ mod tests {
             parse_reply(text),
             Reply::Failed("Spot read stopped at user request!".into())
         );
+    }
+
+    /// What Argyll 3.3 prints in `inst_handle_calibrate`.
+    #[test]
+    fn a_meter_that_needs_zeroing_says_how() {
+        let asks = [
+            (
+                "Place cap on the instrument, or place on a dark surface,\nor place on the calibration reference,\n and then hit any key to continue,\n",
+                Zeroing::Dark,
+            ),
+            (
+                "Place the instrument on its reflective white reference S/N 1234,\n and then hit any key to continue,\n",
+                Zeroing::Tile,
+            ),
+            (
+                "Set instrument sensor to calibration position,\n and then hit any key to continue,\n",
+                Zeroing::Dial,
+            ),
+            (
+                "Place the instrument on a 80% white test patch,\n and then hit any key to continue,\n",
+                Zeroing::Other("Place the instrument on a 80% white test patch".into()),
+            ),
+        ];
+        for (asked, expected) in asks {
+            let text = format!("Init instrument success !\n\n{asked}");
+            assert_eq!(parse_reply(&text), Reply::Pending, "before the question ends");
+            for end in [
+                " or hit Esc or Q to abort: ",
+                " or hit Esc or Q to abort, or S to skip: ",
+            ] {
+                let asked = format!("\n{asked}{end}");
+                assert_eq!(parse_reply(&asked), Reply::Zero(expected.clone()));
+            }
+        }
+        let failed =
+            "\nCalibration failed with 'Dark reading is too light' (x)\nHit any key to retry, or Esc or Q to abort:\n";
+        assert_eq!(parse_reply(failed), Reply::ZeroFailed);
+        let done = format!("\nCalibration complete\n\nPlace instrument on spot\nHit ESC or Q to exit, {READY} ");
+        assert_eq!(parse_reply(&done), Reply::Ready(None));
     }
 }

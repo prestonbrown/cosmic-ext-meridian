@@ -4,7 +4,7 @@ use meridian_core::color::{Chromaticity, Xyz};
 use meridian_core::gamut::{self, Triangle};
 use meridian_core::goal::{Goal, Target};
 use meridian_hw::session::balance;
-use meridian_hw::store::{Kind, Record};
+use meridian_hw::store::{ByEye, Kind, Record};
 
 pub const GOALS: [&str; 4] = ["Vivid", "Accurate", "Photo editing", "Print matching"];
 
@@ -27,12 +27,27 @@ pub fn age(seconds: u64) -> String {
     }
 }
 
-/// The state of a display, from its history (oldest first).
-pub fn status(history: &[Record], now: u64) -> (bool, String) {
-    let Some(calibration) = history.iter().rfind(|r| r.kind == Kind::Calibration) else {
-        return (false, "Not calibrated yet".into());
+/// The state of a display, from its history (oldest first) and its last match by eye.
+/// True when it was measured and can be relied on.
+pub fn status(history: &[Record], eye: Option<&ByEye>, now: u64) -> (bool, String) {
+    let calibration = history.iter().rfind(|r| r.kind == Kind::Calibration);
+    let by_eye = eye
+        .filter(|e| calibration.is_none_or(|c| e.taken_at >= c.taken_at))
+        .map(|e| {
+            let when = age(now.saturating_sub(e.taken_at));
+            format!("matched by eye with the {}, {when}", e.beside)
+        });
+    let Some(calibration) = calibration else {
+        return (
+            false,
+            by_eye.map_or("Not calibrated yet".into(), |m| format!("Not calibrated, {m}")),
+        );
     };
     let calibrated = format!("Calibrated {}", age(now.saturating_sub(calibration.taken_at)));
+    // The user moved it on purpose, so a later check finding it moved says nothing.
+    if let Some(matched) = by_eye {
+        return (true, format!("{calibrated}, then {matched}"));
+    }
     if let Some(check) = history.last().filter(|r| r.kind == Kind::Check) {
         let checked = age(now.saturating_sub(check.taken_at));
         return if holds(check, calibration) {
@@ -171,22 +186,39 @@ mod tests {
     #[test]
     fn status_follows_the_latest_result() {
         let day = 86_400;
-        assert!(!status(&[], 0).0);
+        assert!(!status(&[], None, 0).0);
         let mut first = record(0, Kind::Calibration);
         first.matched_with = vec!["U3415W".into()];
         assert_eq!(
-            status(std::slice::from_ref(&first), 3 * day),
+            status(std::slice::from_ref(&first), None, 3 * day),
             (true, "Calibrated 3 days ago, matched with U3415W".into())
         );
         let good = record(2 * day, Kind::Check);
-        assert!(status(&[first.clone(), good.clone()], 3 * day).0);
+        assert!(status(&[first.clone(), good.clone()], None, 3 * day).0);
         let mut warm = good.clone();
         warm.white = D50.at_luminance(120.0);
-        let (ok, text) = status(&[first.clone(), warm], 3 * day);
+        let (ok, text) = status(&[first.clone(), warm], None, 3 * day);
         assert!(!ok && text.starts_with("Drifted"), "{text}");
         let mut dim = good;
         dim.white = D65.at_luminance(100.0);
-        assert!(!status(&[first, dim], 3 * day).0);
+        let drifted = [first, dim];
+        assert!(!status(&drifted, None, 3 * day).0);
+        let eye = |taken_at| ByEye {
+            taken_at,
+            beside: "Other".into(),
+            brightness: 40,
+            gains: [100; 3],
+        };
+        // A match by eye counts from when it was made, until the next calibration.
+        let (ok, text) = status(&drifted, Some(&eye(2 * day)), 3 * day);
+        assert!(
+            ok && text.ends_with("then matched by eye with the Other, 1 day ago"),
+            "{text}"
+        );
+        let (_, text) = status(&[record(day, Kind::Calibration)], Some(&eye(0)), 3 * day);
+        assert_eq!(text, "Calibrated 2 days ago");
+        let (ok, text) = status(&[], Some(&eye(0)), day);
+        assert!(!ok && text.contains("by eye"), "{text}");
     }
 
     #[test]

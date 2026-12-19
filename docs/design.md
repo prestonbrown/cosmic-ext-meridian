@@ -184,6 +184,19 @@ Shown after a calibration or a check, and from the Results button on a calibrate
 - **Per display.** White before and after, brightness, and 16 checked colors as squares: the
   color aimed for on the left half, the measured one on the right.
 
+### Match by eye
+
+Two panels can measure the same and look different: a meter's correction may not fit the panel,
+and eyes differ on narrow-band light. Seen on 2026-12-19: the U4025QW and U3415W measured 0.0006
+u'v' apart after matching, and the 40-inch looked yellower.
+
+The user names the display that looks right. The same white, gray or photo then covers both, and
+a card on the other one moves its warmth, green and brightness. The card stays away from the edge
+between the displays. It uses the same gains, snapshot and undo as a calibration, and needs no
+meter. It is recorded as made by eye, with no accuracy. The next calibration replaces it.
+
+A Flatpak cannot cover the displays. There the controls are in the window.
+
 ### Expert details
 
 Targets as numbers, patch count (Fast 90 / Thorough 400), meter correction type, ΔE, the last
@@ -200,6 +213,10 @@ eight measurements per display, and the folder with the raw files (`.ti3`, `.icc
 - **Argyll output parsing** is one module with recorded transcripts as test fixtures.
 - **Meter correction:** chosen per display from the EDID and backlight type, user-overridable
   in Expert details.
+
+Some meters must find their own zero, capped or on their base, each time Argyll opens them. The
+question comes before placing the meter, once per display. Argyll's zero for a Spyder X lasts 30
+minutes, longer than one display takes.
 
 ### Monitor control (DDC)
 

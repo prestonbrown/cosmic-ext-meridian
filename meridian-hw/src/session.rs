@@ -10,16 +10,18 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use meridian_core::adjust::{Meter, WhiteConfig, adjust_display, adjust_luminance};
+use meridian_core::adjust::{Meter, MeterError, WhiteConfig, adjust_display, adjust_luminance};
 use meridian_core::argyll::cgats::Sample;
+use meridian_core::argyll::spotread::Zeroing;
 use meridian_core::color::{Xyz, delta_e2000};
-use meridian_core::ddc::{DdcError, MonitorControl, PanelState, Snapshot, Vcp};
+use meridian_core::ddc::{DdcError, MonitorControl, PanelState, Snapshot, UserSlot, Vcp};
 use meridian_core::goal::{Gamut, Goal, Target};
 use meridian_core::matching::{DisplayCapability, shared_target};
 
 use crate::argyll::{self, ProfileKind};
 use crate::patch::{Desk, Scene};
 use crate::progress::{Later, Pace, Progress, Work};
+use crate::spotread::Ask;
 use crate::store::{Accuracy, Checked, Kind, Record};
 use crate::{recovery, store};
 
@@ -45,7 +47,8 @@ pub trait Rig {
     fn open(&mut self, display: &DisplayPlan) -> Result<Station>;
     /// Monitor control alone, without covering the display.
     fn control(&mut self, display: &DisplayPlan) -> Result<Option<Box<dyn MonitorControl>>>;
-    fn meter(&mut self, display: &DisplayPlan) -> Result<Box<dyn Meter>>;
+    /// Calls `ask` when the meter must be set up to find its zero first.
+    fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +112,8 @@ pub struct Plan {
     pub matching: bool,
     pub displays: Vec<DisplayPlan>,
     pub patches: usize,
+    /// The meter finds its zero at every start, so that comes before it is put in place.
+    pub zero_first: bool,
     pub dirs: Dirs,
 }
 
@@ -133,6 +138,12 @@ pub enum Step {
     /// `Continue`. `trouble` is why the last try did not work.
     Place {
         trouble: Option<Trouble>,
+    },
+    /// The meter is to be set up to find its zero, off the display. `Continue` starts that.
+    Zero {
+        how: Zeroing,
+        /// The last try did not work.
+        failed: bool,
     },
     Starting,
     Adjust,
@@ -194,7 +205,6 @@ struct Finished {
 
 struct Session<'a> {
     plan: &'a Plan,
-    rig: &'a mut dyn Rig,
     ch: &'a Channels,
     /// The display being worked on, an index into the plan.
     current: usize,
@@ -220,20 +230,11 @@ mod usual {
 /// ended by choice, by cancel or by an error. An error about settings that could not be put
 /// back comes before any other, and leaves the saved snapshot for the next start.
 pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
-    // What an interrupted run left changed is restored first. Capturing it as it is now would
-    // replace the only record of the settings before that run.
-    for display in &plan.displays {
-        if let Some(snapshot) = recovery::load(&plan.dirs.recovery, display)
-            .with_context(|| format!("the saved settings of {} cannot be read", display.name))?
-        {
-            put_back(rig, display, &snapshot, &plan.dirs.recovery)?;
-        }
-    }
+    restore_leftovers(rig, &plan.displays, &plan.dirs.recovery)?;
     let work = plan.dirs.data.join(format!("work-{}", std::process::id()));
     let mut snapshots = Vec::new();
     let mut session = Session {
         plan,
-        rig,
         ch,
         current: 0,
         before: BTreeMap::new(),
@@ -241,27 +242,83 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
         pace: Pace::default(),
     };
     let result = session
-        .displays(&work, &mut snapshots)
+        .displays(rig, &work, &mut snapshots)
         .and_then(|done| session.review(done));
     let _ = fs::remove_dir_all(&work);
+    finish(result, rig, &plan.displays, &snapshots, &plan.dirs.recovery, &ch.cancel)
+}
+
+/// Restores what an interrupted run left changed. Capturing it as it is now would replace the
+/// only record of the settings before that run.
+pub(crate) fn restore_leftovers(rig: &mut dyn Rig, displays: &[DisplayPlan], dir: &Path) -> Result<()> {
+    for display in displays {
+        if let Some(snapshot) = recovery::load(dir, display)
+            .with_context(|| format!("the saved settings of {} cannot be read", display.name))?
+        {
+            put_back(rig, display, &snapshot, dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the snapshots when the result is kept, and otherwise restores every one.
+pub(crate) fn finish(
+    result: Result<Ending>,
+    rig: &mut dyn Rig,
+    displays: &[DisplayPlan],
+    snapshots: &[(usize, Snapshot)],
+    dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Ending> {
     if matches!(result, Ok(Ending::Kept)) {
         let mut cleared = Ok(());
-        for (index, _) in &snapshots {
-            cleared = cleared.and(recovery::clear(&plan.dirs.recovery, &plan.displays[*index]));
+        for (index, _) in snapshots {
+            cleared = cleared.and(recovery::clear(dir, &displays[*index]));
         }
-        cleared.context("the calibration was kept, but Meridian will offer to undo it at the next start")?;
+        cleared.context("the result was kept, but Meridian will offer to undo it at the next start")?;
         return result;
     }
     let mut failed = None;
     for (index, snapshot) in snapshots.iter().rev() {
-        if let Err(e) = put_back(rig, &plan.displays[*index], snapshot, &plan.dirs.recovery) {
+        if let Err(e) = put_back(rig, &displays[*index], snapshot, dir) {
             failed.get_or_insert(e);
         }
     }
     match failed {
         Some(e) => Err(e),
-        None if ch.cancel.load(Ordering::Relaxed) => Ok(Ending::Canceled),
+        None if cancel.load(Ordering::Relaxed) => Ok(Ending::Canceled),
         None => result,
+    }
+}
+
+/// Saves the monitor's settings, on disk and in `snapshots`, and returns the preset whose
+/// gains can be changed. `None` when the monitor has no such controls.
+pub(crate) fn capture(
+    control: &mut Box<dyn MonitorControl>,
+    index: usize,
+    display: &DisplayPlan,
+    dir: &Path,
+    snapshots: &mut Vec<(usize, Snapshot)>,
+) -> Result<Option<UserSlot>> {
+    if PanelState::read(control).is_err() {
+        return Ok(None);
+    }
+    let mut latest = None;
+    let captured = Snapshot::capture(control, &mut |s| {
+        let saved = recovery::save(dir, display, s).map_err(|e| DdcError::NotSaved(e.to_string()));
+        // Once a first copy is on disk, the monitor may be changing.
+        if saved.is_ok() || latest.is_some() {
+            latest = Some(s.clone());
+        }
+        saved
+    });
+    if let Some(snapshot) = latest {
+        snapshots.push((index, snapshot));
+    }
+    match captured {
+        Ok(snapshot) => Ok(snapshot.slot()),
+        Err(DdcError::NoAdjustablePreset) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -276,7 +333,7 @@ pub fn put_back(rig: &mut dyn Rig, display: &DisplayPlan, snapshot: &Snapshot, d
     Ok(())
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -380,7 +437,7 @@ fn work(plan: &Plan, step: &Step, queued: usize) -> (Work, Later) {
     };
     let rest = |done: usize, total: usize| total.saturating_sub(done + 1) as f64;
     let (work, fixed, readings) = match *step {
-        Step::Place { .. } => (Work::Waiting, usual::START + adjust + profile, patches + checks),
+        Step::Place { .. } | Step::Zero { .. } => (Work::Waiting, usual::START + adjust + profile, patches + checks),
         Step::Starting => (Work::Fixed(usual::START), adjust + profile, patches + checks),
         Step::Adjust => (Work::Fixed(adjust), profile, patches + checks),
         Step::Guide(_) => (Work::Waiting, profile, patches + checks),
@@ -436,7 +493,12 @@ impl Session<'_> {
 
     /// Takes displays in turn. When matching finds one that cannot reach the brightness the
     /// earlier ones were set to, those go around again at the lower one.
-    fn displays(&mut self, work: &Path, snapshots: &mut Vec<(usize, Snapshot)>) -> Result<Vec<Finished>> {
+    fn displays(
+        &mut self,
+        rig: &mut dyn Rig,
+        work: &Path,
+        snapshots: &mut Vec<(usize, Snapshot)>,
+    ) -> Result<Vec<Finished>> {
         let mut queue: VecDeque<usize> = (0..self.plan.displays.len()).collect();
         let mut capabilities: Vec<DisplayCapability> = Vec::new();
         let mut finished: Vec<Finished> = Vec::new();
@@ -445,7 +507,7 @@ impl Session<'_> {
             self.queued = queue.len();
             let display = &self.plan.displays[index];
             let target = shared_target(self.plan.target, &capabilities).target;
-            let (mut station, mut meter, white) = self.place(display)?;
+            let (mut station, mut meter, white) = self.place(rig, display)?;
             self.before.entry(index).or_insert(white);
             if self.plan.kind == Kind::Check {
                 finished.push(self.check(index, &mut station, &mut meter)?);
@@ -475,22 +537,58 @@ impl Session<'_> {
 
     /// Asks for the meter to be put on the display, and covers the display only once the user
     /// says it is there. Asks again when the meter cannot be found there.
-    fn place(&mut self, display: &DisplayPlan) -> Result<(Station, Box<dyn Meter>, Xyz)> {
+    fn place(&mut self, rig: &mut dyn Rig, display: &DisplayPlan) -> Result<(Station, Box<dyn Meter>, Xyz)> {
         let mut trouble = None;
+        // A meter that has found its zero is kept, so it need not do that again.
+        let mut zeroed = None;
+        if self.plan.zero_first {
+            self.step(Step::Starting)?;
+            match self.start_meter(rig, display)? {
+                Some((meter, _)) => zeroed = Some(meter),
+                None => trouble = Some(Trouble::NoMeter),
+            }
+        }
         loop {
             self.wait_for_continue(Step::Place { trouble })?;
             self.step(Step::Starting)?;
-            let Ok(mut meter) = self.rig.meter(display) else {
-                self.check_cancel()?;
-                trouble = Some(Trouble::NoMeter);
-                continue;
+            let (mut meter, keep) = match zeroed.take() {
+                Some(meter) => (meter, true),
+                None => match self.start_meter(rig, display)? {
+                    Some((meter, false)) => (meter, false),
+                    Some((meter, true)) => {
+                        // Finding its zero took it off the display.
+                        (zeroed, trouble) = (Some(meter), None);
+                        continue;
+                    }
+                    None => {
+                        trouble = Some(Trouble::NoMeter);
+                        continue;
+                    }
+                },
             };
-            let mut station = self.rig.open(display)?;
+            let mut station = rig.open(display)?;
             if let Some(white) = self.find_meter(&mut station, &mut meter)? {
                 return Ok((station, meter, white));
             }
             trouble = Some(Trouble::NotSeen);
+            zeroed = keep.then_some(meter);
         }
+    }
+
+    /// The meter, and whether it had to find its zero. `None` when it does not answer.
+    fn start_meter(&mut self, rig: &mut dyn Rig, display: &DisplayPlan) -> Result<Option<(Box<dyn Meter>, bool)>> {
+        let mut zeroed = false;
+        let started = rig.meter(display, &mut |how, failed| {
+            zeroed = true;
+            let how = how.clone();
+            let ready = self.wait_for_continue(Step::Zero { how, failed });
+            ready
+                .and_then(|()| self.step(Step::Starting))
+                .map(|_| ())
+                .map_err(|e| MeterError::Failed(e.to_string()))
+        });
+        self.check_cancel()?;
+        Ok(started.ok().map(|meter| (meter, zeroed)))
     }
 
     fn wait_for_continue(&mut self, step: Step) -> Result<()> {
@@ -550,26 +648,9 @@ impl Session<'_> {
         };
         if !snapshots.iter().any(|(i, _)| *i == index) {
             // A monitor without all of these controls is adjusted by hand.
-            if PanelState::read(control).is_err() {
-                return self.guide(station, meter, target);
-            }
             let (dir, display) = (&self.plan.dirs.recovery, &self.plan.displays[index]);
-            let mut latest = None;
-            let captured = Snapshot::capture(control, &mut |s| {
-                let saved = recovery::save(dir, display, s).map_err(|e| DdcError::NotSaved(e.to_string()));
-                // Once a first copy is on disk, the monitor may be changing.
-                if saved.is_ok() || latest.is_some() {
-                    latest = Some(s.clone());
-                }
-                saved
-            });
-            if let Some(snapshot) = latest {
-                snapshots.push((index, snapshot));
-            }
-            match captured {
-                Ok(_) => {}
-                Err(DdcError::NoAdjustablePreset) => return self.guide(station, meter, target),
-                Err(e) => return Err(e.into()),
+            if capture(control, index, display, dir, snapshots)?.is_none() {
+                return self.guide(station, meter, target);
             }
         }
         // An sRGB mode limits the gamut inside the monitor, but fixes its own white.
@@ -865,6 +946,7 @@ mod tests {
             matching: true,
             displays: rig.displays(),
             patches: 60,
+            zero_first: false,
             dirs,
         }
     }
@@ -877,7 +959,7 @@ mod tests {
             for event in inbox {
                 match &event {
                     Event::Step {
-                        step: Step::Place { .. },
+                        step: Step::Place { .. } | Step::Zero { .. },
                         ..
                     } => {
                         // A double click, whose second press must not count for anything else.
@@ -964,6 +1046,44 @@ mod tests {
         );
         assert_eq!((more, rig.times_covered()), (0, 0));
         let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
+    }
+
+    /// The questions about the meter, in order, with whether each follows a failure.
+    fn questions(run: &Run) -> Vec<(&'static str, bool)> {
+        let of = |e: &Event| match e {
+            Event::Step {
+                step: Step::Place { trouble },
+                ..
+            } => Some(("place", trouble.is_some())),
+            Event::Step {
+                step: Step::Zero { failed, .. },
+                ..
+            } => Some(("zero", *failed)),
+            _ => None,
+        };
+        run.events.iter().filter_map(of).collect()
+    }
+
+    #[test]
+    fn a_meter_finds_its_zero_once_for_each_display_and_is_put_in_place_after() {
+        let (zero, place) = (("zero", false), ("place", false));
+        let (zero_again, place_again) = (("zero", true), ("place", true));
+        for (zero_first, missed, expected) in [
+            (true, 0, vec![zero, zero_again, place]),
+            (false, 0, vec![place, zero, zero_again, place]),
+            // Not finding the meter on the display is no reason to find its zero again.
+            (true, 2, vec![zero, zero_again, place, place_again]),
+        ] {
+            let rig = FakeRig::two_displays();
+            rig.zero_tries(2);
+            rig.misplace_meter_for(missed, 0.0);
+            let mut p = plan(&rig, Goal::Vivid, dirs(&format!("zero-{zero_first}-{missed}")));
+            p.displays.truncate(1);
+            p.zero_first = zero_first;
+            let run = play(rig, p, Command::Undo, None);
+            assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
+            assert_eq!(questions(&run), expected, "{zero_first} {missed}");
+        }
     }
 
     #[test]

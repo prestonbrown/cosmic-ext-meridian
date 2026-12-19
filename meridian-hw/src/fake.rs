@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use meridian_core::adjust::{Meter, MeterError};
+use meridian_core::argyll::spotread::Zeroing;
 use meridian_core::color::{Chromaticity, Xyz};
 use meridian_core::ddc::MonitorControl;
 use meridian_core::sim::{SimMeter, SimPanel};
 
 use crate::patch::{Desk, PatchScreen, Scene};
 use crate::session::{DisplayPlan, Rig, Screen, Station};
+use crate::spotread::Ask;
 
 #[derive(Default)]
 struct Faults {
@@ -27,6 +29,7 @@ struct Faults {
     /// Readings that see this much light instead of the display's.
     misplaced: Cell<(usize, f64)>,
     unplugged: Cell<usize>,
+    zero_tries: Cell<usize>,
     covering: Cell<usize>,
     covered: Cell<usize>,
 }
@@ -111,6 +114,11 @@ impl FakeRig {
         self.faults.misplaced.set((readings, light));
     }
 
+    /// The meter asks this many times for its cap at every start. All but the last try fail.
+    pub fn zero_tries(&self, tries: usize) {
+        self.faults.zero_tries.set(tries);
+    }
+
     /// The meter cannot be started this many times.
     pub fn unplug_meter_for(&self, starts: usize) {
         self.faults.unplugged.set(starts);
@@ -167,7 +175,7 @@ impl Rig for FakeRig {
         Ok(Some(Box::new(panel.control())))
     }
 
-    fn meter(&mut self, display: &DisplayPlan) -> Result<Box<dyn Meter>> {
+    fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>> {
         assert_eq!(
             self.faults.covering.get(),
             0,
@@ -176,6 +184,9 @@ impl Rig for FakeRig {
         if self.faults.unplugged.get() > 0 {
             self.faults.unplugged.set(self.faults.unplugged.get() - 1);
             anyhow::bail!("no meter");
+        }
+        for n in 0..self.faults.zero_tries.get() {
+            ask(&Zeroing::Dark, n > 0)?;
         }
         Ok(Box::new(FakeMeter {
             meter: self.find(display)?.1.meter(),

@@ -3,6 +3,7 @@
 mod art;
 #[cfg(debug_assertions)]
 mod demo;
+mod eye;
 mod job;
 mod picture;
 mod results;
@@ -13,17 +14,21 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic::app::{Core, Task};
+use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 use cosmic::dialog::file_chooser;
+use cosmic::iced::event::{self, PlatformSpecific, wayland};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::widget::{self, settings as ui};
 use cosmic::{ApplicationExt as _, Element, theme};
+use meridian_core::argyll::spotread::Zeroing;
 use meridian_core::goal::{Gamut, Goal};
 use meridian_hw::monitor;
 use meridian_hw::progress::Progress;
 use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step, Trouble};
 use meridian_hw::spotread::{self, MeterInfo};
-use meridian_hw::store::{self, Kind, Record};
+use meridian_hw::store::{self, ByEye, Kind, Record};
 
+use eye::Compare;
 use job::Job;
 use results::Results;
 use settings::{PATCH_COUNTS, Settings, WHITES};
@@ -70,6 +75,12 @@ enum Message {
     WarmedUp,
     Command(Command),
     Cancel,
+    /// An output and its connector, or `None` when it is gone.
+    Output(WlOutput, Option<String>),
+    /// Opens the question of which display looks right.
+    ByEye,
+    Beside(usize),
+    Eye(eye::Press),
     Tick,
     Recover,
     Recovered(Result<(), String>),
@@ -89,6 +100,9 @@ enum Page {
         progress: Option<Progress>,
     },
     Results(Results),
+    /// Which display looks right?
+    ChooseByEye,
+    Comparing(Box<Compare>),
     /// Waiting for the session to finish after an answer or a cancel.
     Ending(&'static str),
 }
@@ -96,6 +110,7 @@ enum Page {
 struct Found {
     plan: DisplayPlan,
     history: Vec<Record>,
+    by_eye: Option<ByEye>,
 }
 
 struct App {
@@ -114,6 +129,7 @@ struct App {
     recovery_failed: bool,
     /// The outputs in use when displays were last looked up.
     outputs: Vec<(String, Vec<u8>)>,
+    wl_outputs: Vec<(WlOutput, String)>,
     /// When the meter was last asked for, and whether the answer is still to come.
     asked_for_meter: Option<(Instant, bool)>,
     started: Instant,
@@ -176,6 +192,7 @@ impl App {
         if let Some(dirs) = &self.dirs {
             for d in &mut self.displays {
                 d.history = store::history(&dirs.data, &d.plan.key);
+                d.by_eye = store::by_eye(&dirs.data, &d.plan.key);
             }
         }
     }
@@ -206,6 +223,7 @@ impl App {
             matching: self.settings.matching && displays.len() > 1,
             displays,
             patches: self.settings.patches(),
+            zero_first: self.meter.as_ref().is_some_and(MeterInfo::zeroes_first),
             dirs: self.dirs.clone()?,
         })
     }
@@ -257,6 +275,68 @@ impl App {
         };
     }
 
+    fn is_working(&self) -> bool {
+        self.job.is_some() || matches!(self.page, Page::Comparing(_))
+    }
+
+    /// Meridian can cover displays, except where a sandbox keeps it from doing so.
+    fn output(&self, connector: &str) -> Option<WlOutput> {
+        #[cfg(debug_assertions)]
+        let connector = &demo::real_output(connector);
+        let found = self.wl_outputs.iter().find(|(_, name)| name == connector);
+        found
+            .filter(|_| std::env::var_os("FLATPAK_ID").is_none())
+            .map(|(output, _)| output.clone())
+    }
+
+    fn compare(&mut self, beside: usize) {
+        let Some(dirs) = self.dirs.clone() else { return };
+        let mut moving: Vec<DisplayPlan> = self.displays.iter().map(|d| d.plan.clone()).collect();
+        if beside >= moving.len() {
+            return;
+        }
+        let beside = moving.remove(beside);
+        self.notice = None;
+        let plan = meridian_hw::eye::Plan {
+            displays: moving.clone(),
+            beside: beside.sized_name(),
+            dirs,
+        };
+        let job = Job::by_eye(plan, self.demo);
+        self.page = Page::Comparing(Box::new(Compare::new(job, beside, moving)));
+    }
+
+    /// Covers and uncovers the displays as a match by eye goes on.
+    fn follow_compare(&mut self) -> Task<Message> {
+        let mut page = std::mem::replace(&mut self.page, Page::Home);
+        let Page::Comparing(compare) = &mut page else {
+            self.page = page;
+            return Task::none();
+        };
+        let covered = compare.follow(|connector| self.output(connector));
+        let Some(result) = compare.job.result() else {
+            self.page = page;
+            return covered;
+        };
+        let uncovered = compare.uncover();
+        drop(page);
+        self.notice = match result {
+            Ok(Ending::Kept) => None,
+            Ok(_) => Some("Your settings are as they were.".into()),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        self.reload_history();
+        self.look_for_left_changed();
+        covered.chain(uncovered)
+    }
+
+    fn look_for_left_changed(&mut self) {
+        if let Some(dirs) = &self.dirs {
+            let plans: Vec<DisplayPlan> = self.displays.iter().map(|d| d.plan.clone()).collect();
+            self.left_changed = job::left_changed(&plans, dirs);
+        }
+    }
+
     fn follow_job(&mut self) {
         let Some(job) = &mut self.job else { return };
         // The result first: every event a finished session sent is then already in the queue.
@@ -306,10 +386,7 @@ impl App {
             Err(e) => self.notice = Some(format!("{e:#}")),
         }
         self.page = Page::Home;
-        if let Some(dirs) = &self.dirs {
-            let plans: Vec<DisplayPlan> = self.displays.iter().map(|d| d.plan.clone()).collect();
-            self.left_changed = job::left_changed(&plans, dirs);
-        }
+        self.look_for_left_changed();
     }
 }
 
@@ -368,6 +445,7 @@ impl cosmic::Application for App {
             recovering: false,
             recovery_failed: false,
             outputs: monitor::connected(),
+            wl_outputs: Vec::new(),
             asked_for_meter: None,
             started: Instant::now(),
             expert: false,
@@ -407,8 +485,22 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let every = if self.job.is_some() { 100 } else { 1000 };
-        cosmic::iced::time::every(Duration::from_millis(every)).map(|_| Message::Tick)
+        let every = if self.is_working() { 100 } else { 1000 };
+        let outputs = event::listen_with(|event, _, _| match event {
+            event::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Output(change, output))) => {
+                let name = match change {
+                    wayland::OutputEvent::Created(info) => info?.name,
+                    wayland::OutputEvent::InfoUpdate(info) => info.name,
+                    wayland::OutputEvent::Removed => None,
+                };
+                Some(Message::Output(output, name))
+            }
+            _ => None,
+        });
+        Subscription::batch([
+            cosmic::iced::time::every(Duration::from_millis(every)).map(|_| Message::Tick),
+            outputs,
+        ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -423,6 +515,7 @@ impl cosmic::Application for App {
                     .map(|plan| Found {
                         plan,
                         history: Vec::new(),
+                        by_eye: None,
                     })
                     .collect();
                 self.reload_history();
@@ -511,32 +604,48 @@ impl cosmic::Application for App {
                     Command::Continue => {}
                 }
             }
+            Message::Output(output, name) => {
+                self.wl_outputs.retain(|(o, _)| *o != output);
+                self.wl_outputs.extend(name.map(|n| (output, n)));
+            }
+            Message::ByEye => self.page = Page::ChooseByEye,
+            Message::Beside(index) => self.compare(index),
+            Message::Eye(press) => {
+                if let Page::Comparing(compare) = &mut self.page {
+                    return compare.press(press);
+                }
+            }
             Message::Cancel => match (&self.job, &self.page) {
+                (None, Page::Comparing(compare)) => compare.job.cancel(),
                 (Some(job), _) => {
                     job.cancel();
                     self.page = Page::Ending("Putting your settings back");
                 }
-                (None, Page::WarmUp(_) | Page::Results(_)) => self.page = Page::Home,
+                (None, Page::WarmUp(_) | Page::Results(_) | Page::ChooseByEye) => self.page = Page::Home,
                 _ => {}
             },
             Message::Tick => {
                 self.follow_job();
+                let covers = self.follow_compare();
                 #[cfg(debug_assertions)]
                 if let Some(next) = self.script.next(
-                    self.job.is_some(),
+                    match &self.page {
+                        Page::Comparing(c) => !c.is_ready(),
+                        _ => self.job.is_some(),
+                    },
                     matches!(
                         &self.page,
                         Page::Running {
-                            step: Step::Place { .. },
+                            step: Step::Place { .. } | Step::Zero { .. },
                             ..
                         }
                     ),
                     matches!(&self.page, Page::Results(r) if r.undecided),
                 ) {
-                    return self.update(next);
+                    return covers.chain(self.update(next));
                 }
-                if self.demo || self.job.is_some() || self.recovering {
-                    return Task::none();
+                if self.demo || self.is_working() || self.recovering {
+                    return covers;
                 }
                 let outputs = monitor::connected();
                 if outputs != self.outputs {
@@ -615,6 +724,14 @@ impl cosmic::Application for App {
         Task::none()
     }
 
+    fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
+        match &self.page {
+            Page::Comparing(compare) => compare.cover(id),
+            // A cover that is on its way out.
+            _ => widget::space::horizontal().into(),
+        }
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let page = match &self.page {
             Page::Home => self.home(),
@@ -625,6 +742,8 @@ impl cosmic::Application for App {
                 progress,
             } => self.running(*display, step, progress.as_ref()),
             Page::Results(results) => results::view(results, self.expert),
+            Page::ChooseByEye => self.choose_by_eye(),
+            Page::Comparing(compare) => self.comparing(compare),
             Page::Ending(what) => centered(vec![
                 widget::progress_bar::indeterminate_circular().size(40.0).into(),
                 widget::text::title3(format!("{what}…")).into(),
@@ -665,13 +784,46 @@ impl App {
         self.set_window_title("Meridian".into(), id)
     }
 
+    fn choose_by_eye(&self) -> Element<'_, Message> {
+        let choices = self.displays.iter().enumerate().map(|(i, d)| -> Element<'_, Message> {
+            let choose = widget::button::standard(d.plan.sized_name());
+            choose.on_press(Message::Beside(i)).into()
+        });
+        run_page(vec![
+            self.desk(None, art::Screen::Picture),
+            widget::text::title3("Which display looks right to you?").into(),
+            centered_text(
+                "You will adjust the other one until it looks the same. Your eyes are the judge, so no meter is needed.",
+            ),
+            widget::column::with_children(choices.collect::<Vec<_>>())
+                .spacing(8)
+                .align_x(Alignment::Center)
+                .into(),
+            widget::button::text("Cancel").on_press(Message::Cancel).into(),
+        ])
+    }
+
+    fn comparing<'a>(&'a self, compare: &'a Compare) -> Element<'a, Message> {
+        let mut parts = vec![self.desk(None, art::Screen::Picture)];
+        parts.extend(compare.page());
+        run_page(parts)
+    }
+
+    /// Why nothing can be changed on the displays now, or `None` when it can.
+    fn busy(&self) -> Option<&str> {
+        if self.recovering {
+            return Some("Putting your settings back…");
+        }
+        (!self.left_changed.is_empty()).then_some("Put your settings back first.")
+    }
+
     /// Why calibration cannot start, or `None` when it can.
     fn blocked(&self) -> Option<&str> {
         if let Some(e) = &self.meter_error {
             return Some(e);
         }
         if self.recovering {
-            return Some("Putting your settings back…");
+            return self.busy();
         }
         if self.looked && self.displays.is_empty() {
             return Some("No display was found.");
@@ -682,7 +834,7 @@ impl App {
         if self.meter.is_none() {
             return Some("Getting the meter ready…");
         }
-        (!self.left_changed.is_empty()).then_some("Put your settings back first.")
+        self.busy()
     }
 
     fn home(&self) -> Element<'_, Message> {
@@ -740,7 +892,7 @@ impl App {
                 art::Monitor {
                     desk: d.plan.desk,
                     screen: if this { screen } else { art::Screen::Picture },
-                    badge: match words::status(&d.history, now()) {
+                    badge: match words::status(&d.history, d.by_eye.as_ref(), now()) {
                         _ if on.is_some() => None,
                         (true, _) => Some(art::Badge::Good),
                         (false, _) if d.history.is_empty() => None,
@@ -810,7 +962,7 @@ impl App {
         let ready = self.blocked().is_none();
         let together = self.settings.matching && self.displays.len() > 1;
         for (i, d) in self.displays.iter().enumerate() {
-            let (good, status) = words::status(&d.history, now());
+            let (good, status) = words::status(&d.history, d.by_eye.as_ref(), now());
             let mut buttons: Vec<Element<'_, Message>> = Vec::new();
             if good {
                 buttons.push(
@@ -841,6 +993,15 @@ impl App {
                 ui::item::builder(d.plan.sized_name())
                     .description(status)
                     .control(controls),
+            );
+        }
+        if self.displays.len() > 1 {
+            let start = widget::button::standard("Match by eye…");
+            let idle = self.busy().is_none();
+            section = section.add(
+                ui::item::builder("Still look different, or no meter?")
+                    .description("Adjust one display until it looks like the other.")
+                    .control(start.on_press_maybe(idle.then_some(Message::ByEye))),
             );
         }
         let desktop = ui::item::builder("Colors on the whole desktop")
@@ -1047,6 +1208,30 @@ impl App {
         ])
     }
 
+    fn zeroing(&self, how: &Zeroing, failed: bool) -> Element<'_, Message> {
+        let mut parts = vec![self.desk(None, art::Screen::Picture)];
+        parts.push(widget::text::title3("Zero the meter first").into());
+        if failed {
+            parts.push(widget::warning("That did not work. Check the meter and try again.").into());
+        }
+        parts.push(centered_text(match how {
+            Zeroing::Dark => "Put its cap on, or set it on its base. No light should reach it.".to_string(),
+            Zeroing::Tile => "Set it on its own white tile.".to_string(),
+            Zeroing::Dial => "Turn its dial to the calibration mark.".to_string(),
+            Zeroing::Other(words) => words.clone(),
+        }));
+        let go = widget::button::suggested("Continue");
+        parts.push(
+            widget::row::with_children(vec![
+                widget::button::standard("Cancel").on_press(Message::Cancel).into(),
+                go.on_press(Message::Command(Command::Continue)).into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+        run_page(parts)
+    }
+
     /// Every step has the same layout, around one bar for the whole run.
     fn running(&self, display: usize, step: &Step, progress: Option<&Progress>) -> Element<'_, Message> {
         let on = self.working_on.get(display);
@@ -1056,6 +1241,9 @@ impl App {
             Step::Measure { patch, .. } | Step::Verify { patch, .. } => art::Screen::Patch(*patch),
             _ => art::Screen::Patch([255; 3]),
         };
+        if let Step::Zero { how, failed } = step {
+            return self.zeroing(how, *failed);
+        }
         let mut parts = vec![self.desk(on.map(|d| d.key.as_str()), screen)];
         if let Step::Place { trouble } = step {
             parts.push(
@@ -1092,7 +1280,7 @@ impl App {
             parts.push(widget::text::caption(at).into());
         }
         let title = match step {
-            Step::Place { .. } | Step::Starting => "Getting the meter ready",
+            Step::Place { .. } | Step::Zero { .. } | Step::Starting => "Getting the meter ready",
             Step::Adjust => "Adjusting brightness and color",
             Step::Guide(_) => "Adjust the monitor's own controls",
             Step::Measure { .. } => "Measuring colors",

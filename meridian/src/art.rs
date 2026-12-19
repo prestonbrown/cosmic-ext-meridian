@@ -141,6 +141,19 @@ static WALLPAPER: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../a
 static LORIKEET: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../assets/lorikeet.jpg")));
 static LORIKEET_VIVID: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../assets/lorikeet-vivid.jpg")));
 
+/// The desk's wallpaper by itself.
+pub fn photo_alone() -> Handle {
+    static PHOTO: LazyLock<Handle> = LazyLock::new(|| {
+        let (w, h) = (1100.0, 683.0);
+        let mut svg =
+            format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">"##);
+        image(&mut svg, &WALLPAPER, Rect { x: 0.0, y: 0.0, w, h });
+        svg.push_str("</svg>");
+        Handle::from_memory(svg.into_bytes())
+    });
+    PHOTO.clone()
+}
+
 /// A photo filling `r`, cropped to its shape.
 fn image(out: &mut String, photo: &str, r: Rect) {
     let Rect { x, y, w, h } = r;

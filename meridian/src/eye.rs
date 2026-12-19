@@ -1,0 +1,322 @@
+//! Matching displays by eye: the same thing fills both, and a small card on one moves it.
+
+use cosmic::app::Task;
+use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
+use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::platform_specific::shell::commands::layer_surface::{
+    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
+};
+use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{IcedOutput, SctkLayerSurfaceSettings};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, window};
+use cosmic::{Element, theme, widget};
+use meridian_core::eye::{Look, REACH};
+use meridian_hw::eye::{Command, Event, Setting};
+use meridian_hw::patch::Desk;
+use meridian_hw::session::DisplayPlan;
+
+use crate::job::Job;
+use crate::{Message, art, centered_text};
+
+/// What fills both displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    White,
+    Gray,
+    Photo,
+}
+
+#[derive(Debug, Clone)]
+pub enum Press {
+    Show(Show),
+    Move(Setting),
+    Reset,
+    Next,
+    Keep,
+    Undo,
+}
+
+pub struct Compare {
+    pub job: Job<Event, Command>,
+    /// The display that looks right.
+    beside: DisplayPlan,
+    /// The displays to move, in turn.
+    moving: Vec<DisplayPlan>,
+    /// The one being moved and where it began, once it is ready.
+    ready: Option<(usize, Setting)>,
+    setting: Setting,
+    show: Show,
+    /// The surfaces covering the display that looks right, and the one being moved.
+    covers: [Option<window::Id>; 2],
+}
+
+impl Compare {
+    pub fn new(job: Job<Event, Command>, beside: DisplayPlan, moving: Vec<DisplayPlan>) -> Self {
+        Self {
+            job,
+            beside,
+            moving,
+            ready: None,
+            setting: Setting {
+                look: Look::default(),
+                brightness: 0,
+            },
+            show: Show::White,
+            covers: [None; 2],
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    /// Covers the displays once the next one can be moved. `output` finds one by connector.
+    pub fn follow(&mut self, output: impl Fn(&str) -> Option<WlOutput>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for Event::Ready { display, start } in self.job.events() {
+            self.ready = Some((display, start));
+            self.setting = start;
+            let plans = [Some(&self.beside), self.moving.get(display)];
+            for (cover, plan) in self.covers.iter_mut().zip(plans) {
+                if cover.is_none()
+                    && let Some(output) = plan.and_then(|p| output(&p.connector))
+                {
+                    let id = window::Id::unique();
+                    *cover = Some(id);
+                    tasks.push(get_layer_surface(over(id, output)));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub fn press(&mut self, press: Press) -> Task<Message> {
+        let Some((_, start)) = self.ready else {
+            return Task::none();
+        };
+        match press {
+            Press::Show(show) => self.show = show,
+            Press::Move(setting) => self.set(setting),
+            Press::Reset => self.set(start),
+            Press::Next => {
+                self.job.send(Command::Next);
+                self.ready = None;
+                return uncover(self.covers[1].take());
+            }
+            Press::Keep => self.job.send(Command::Keep),
+            Press::Undo => self.job.send(Command::Undo),
+        }
+        Task::none()
+    }
+
+    fn set(&mut self, setting: Setting) {
+        self.setting = setting;
+        self.job.send(Command::Set(setting));
+    }
+
+    pub fn uncover(&mut self) -> Task<Message> {
+        Task::batch(self.covers.iter_mut().map(|c| uncover(c.take())))
+    }
+
+    /// The whole of a covered display.
+    pub fn cover(&self, id: window::Id) -> Element<'_, Message> {
+        let (beside, moving) = (self.beside.desk, self.ready.and_then(|(i, _)| self.moving[i].desk));
+        let (card, (x, y)) = if self.covers[1] == Some(id) {
+            (self.controls(), away(moving, beside))
+        } else {
+            let this = widget::text::body("This one looks right. Match the other one to it.");
+            (this.into(), away(beside, moving))
+        };
+        let card = widget::container(card).padding(20).class(theme::Container::custom(|_| {
+            let light = Color::from_rgb8(0xf2, 0xf2, 0xf2);
+            widget::container::Style {
+                text_color: Some(light),
+                icon_color: Some(light),
+                background: Some(Background::Color(Color::from_rgb8(0x1c, 0x1c, 0x1e))),
+                border: Border {
+                    radius: 12.0.into(),
+                    ..Border::default()
+                },
+                ..widget::container::Style::default()
+            }
+        }));
+        let card = widget::container(card)
+            .padding(32)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(x)
+            .align_y(y);
+        let level = match self.show {
+            Show::White => 1.0,
+            Show::Gray => 0.5,
+            Show::Photo => {
+                let photo = widget::svg(art::photo_alone())
+                    .content_fit(ContentFit::Cover)
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                return cosmic::iced::widget::stack![photo, card].into();
+            }
+        };
+        card.class(theme::Container::custom(move |_| widget::container::Style {
+            background: Some(Background::Color(Color::from_rgb(level, level, level))),
+            ..widget::container::Style::default()
+        }))
+        .into()
+    }
+
+    pub fn controls(&self) -> Element<'_, Message> {
+        let Some((at, start)) = self.ready else {
+            return widget::text::body("Getting the display ready…").into();
+        };
+        let press = |p: Press| Message::Eye(p);
+        let now = self.setting;
+        let shows = [(Show::White, "White"), (Show::Gray, "Gray"), (Show::Photo, "Photo")].map(
+            |(show, name)| -> Element<'_, Message> {
+                let button = if show == self.show {
+                    widget::button::suggested(name)
+                } else {
+                    widget::button::standard(name)
+                };
+                button.on_press(press(Press::Show(show))).into()
+            },
+        );
+        let warmth = move |warmth| {
+            press(Press::Move(Setting {
+                look: Look { warmth, ..now.look },
+                ..now
+            }))
+        };
+        let green = move |green| {
+            press(Press::Move(Setting {
+                look: Look { green, ..now.look },
+                ..now
+            }))
+        };
+        let brightness = move |brightness| press(Press::Move(Setting { brightness, ..now }));
+        let mut buttons: Vec<Element<'_, Message>> = vec![
+            widget::button::text("Start over")
+                .on_press_maybe((now != start).then(|| press(Press::Reset)))
+                .into(),
+            widget::space::horizontal().into(),
+            widget::button::standard("Undo").on_press(press(Press::Undo)).into(),
+        ];
+        buttons.push(if at + 1 < self.moving.len() {
+            let next = widget::button::suggested("Next display");
+            next.on_press(press(Press::Next)).into()
+        } else {
+            let keep = widget::button::suggested("They match. Keep");
+            keep.on_press(press(Press::Keep)).into()
+        });
+        widget::column::with_children(vec![
+            widget::text::title4(format!("Make this look like the {}", self.beside.sized_name())).into(),
+            widget::row::with_children(Vec::from(shows)).spacing(8).into(),
+            row(
+                "Cooler",
+                "Warmer",
+                widget::slider(-REACH..=REACH, now.look.warmth, warmth).into(),
+            ),
+            row(
+                "Pinker",
+                "Greener",
+                widget::slider(-REACH..=REACH, now.look.green, green).into(),
+            ),
+            row(
+                "Dimmer",
+                "Brighter",
+                widget::slider(0..=100, now.brightness, brightness).into(),
+            ),
+            widget::text::caption("Look back and forth. Get the white right first, then check the photo.").into(),
+            widget::row::with_children(buttons)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(14)
+        .width(Length::Fixed(480.0))
+        .into()
+    }
+
+    /// The same controls in the window, for when the displays cannot be covered.
+    pub fn page(&self) -> Vec<Element<'_, Message>> {
+        let mut page = vec![self.controls()];
+        if self.is_ready() && self.covers[1].is_none() {
+            page.push(centered_text(
+                "Open the same white page or photo on both displays to compare them.",
+            ));
+        }
+        page
+    }
+}
+
+fn row<'a>(less: &'a str, more: &'a str, slider: Element<'a, Message>) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        widget::text::body(less).width(64).into(),
+        slider,
+        widget::text::body(more).width(64).into(),
+    ])
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn uncover(cover: Option<window::Id>) -> Task<Message> {
+    cover.map_or_else(Task::none, destroy_layer_surface)
+}
+
+fn over(id: window::Id, output: WlOutput) -> SctkLayerSurfaceSettings {
+    SctkLayerSurfaceSettings {
+        id,
+        layer: Layer::Overlay,
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        anchor: Anchor::all(),
+        output: IcedOutput::Output(output),
+        namespace: "meridian-compare".into(),
+        size: Some((None, None)),
+        exclusive_zone: -1,
+        size_limits: cosmic::iced::Limits::NONE,
+        ..SctkLayerSurfaceSettings::default()
+    }
+}
+
+/// Where a card goes so that the edge next to the other display stays clear.
+fn away(this: Option<Desk>, other: Option<Desk>) -> (Horizontal, Vertical) {
+    let (Some(this), Some(other)) = (this, other) else {
+        return (Horizontal::Center, Vertical::Center);
+    };
+    let height = |d: Desk| d.extent.1 as i32;
+    if other.at.1 + height(other) <= this.at.1 {
+        (Horizontal::Center, Vertical::Bottom)
+    } else if this.at.1 + height(this) <= other.at.1 {
+        (Horizontal::Center, Vertical::Top)
+    } else if other.at.0 < this.at.0 {
+        (Horizontal::Right, Vertical::Center)
+    } else {
+        (Horizontal::Left, Vertical::Center)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_keeps_clear_of_the_edge_between_the_displays() {
+        let desk = |x, y| {
+            Some(Desk {
+                at: (x, y),
+                extent: (1000, 500),
+                size: None,
+            })
+        };
+        let here = desk(0, 0);
+        let cases = [
+            (desk(100, -500), (Horizontal::Center, Vertical::Bottom)),
+            (desk(100, 500), (Horizontal::Center, Vertical::Top)),
+            (desk(-1000, 100), (Horizontal::Right, Vertical::Center)),
+            (desk(1000, -100), (Horizontal::Left, Vertical::Center)),
+            (None, (Horizontal::Center, Vertical::Center)),
+        ];
+        for (other, expected) in cases {
+            assert_eq!(away(here, other), expected, "{other:?}");
+        }
+    }
+}

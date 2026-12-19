@@ -87,28 +87,55 @@ pub fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
 
 /// Returns the record's file.
 pub fn add(dir: &Path, display: &str, record: &Record) -> io::Result<PathBuf> {
-    let dir = dir.join(display);
-    fs::create_dir_all(&dir)?;
     let kind = match record.kind {
         Kind::Calibration => "calibration",
         Kind::Check => "check",
     };
-    let path = dir.join(format!("{:012}-{kind}.json", record.taken_at));
+    write(dir, display, &format!("{:012}-{kind}.json", record.taken_at), record)
+}
+
+fn write(dir: &Path, display: &str, name: &str, record: &impl Serialize) -> io::Result<PathBuf> {
+    let dir = dir.join(display);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
     let partial = path.with_extension("partial");
     fs::write(&partial, serde_json::to_vec_pretty(record)?)?;
     fs::rename(partial, &path)?;
     Ok(path)
 }
 
-/// Every readable record for a display, oldest first.
-pub fn history(dir: &Path, display: &str) -> Vec<Record> {
-    let mut all: Vec<Record> = fs::read_dir(dir.join(display))
-        .into_iter()
-        .flatten()
-        .flatten()
+/// Every file in `dir` that holds a `T`. The other kinds lack its fields.
+fn read_all<T: for<'a> Deserialize<'a>>(dir: &Path) -> Vec<T> {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
-        .collect();
+        .collect()
+}
+
+/// A display the user matched with another by looking at both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ByEye {
+    pub taken_at: u64,
+    /// The display it was compared with.
+    pub beside: String,
+    pub brightness: u16,
+    pub gains: [u16; 3],
+}
+
+pub fn add_by_eye(dir: &Path, display: &str, record: &ByEye) -> io::Result<()> {
+    write(dir, display, &format!("{:012}-eye.json", record.taken_at), record).map(|_| ())
+}
+
+/// The last time this display was matched by eye.
+pub fn by_eye(dir: &Path, display: &str) -> Option<ByEye> {
+    let all = read_all::<ByEye>(&dir.join(display));
+    all.into_iter().max_by_key(|r| r.taken_at)
+}
+
+/// Every readable calibration and check of a display, oldest first.
+pub fn history(dir: &Path, display: &str) -> Vec<Record> {
+    let mut all: Vec<Record> = read_all(&dir.join(display));
     all.sort_by_key(|r| r.taken_at);
     all
 }
@@ -148,6 +175,16 @@ mod tests {
         add(&dir, "A", &sample(1_900_000_000, Kind::Check)).unwrap();
         add(&dir, "A", &sample(900_000_000, Kind::Calibration)).unwrap();
         fs::write(dir.join("A/junk.json"), "{").unwrap();
+        for (taken_at, beside) in [(2_000_000_000, "new"), (1_000_000_000, "old")] {
+            let eye = ByEye {
+                taken_at,
+                beside: beside.into(),
+                brightness: 40,
+                gains: [100; 3],
+            };
+            add_by_eye(&dir, "A", &eye).unwrap();
+        }
+        assert_eq!(by_eye(&dir, "A").unwrap().beside, "new");
         let times: Vec<u64> = history(&dir, "A").iter().map(|r| r.taken_at).collect();
         assert_eq!(times, [900_000_000, 1_900_000_000]);
         assert!(history(&dir, "B").is_empty());

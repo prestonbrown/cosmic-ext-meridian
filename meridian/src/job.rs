@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use meridian_hw::eye;
 use meridian_hw::fake::FakeRig;
 use meridian_hw::hardware::HardwareRig;
 use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, put_back, run};
@@ -14,53 +15,82 @@ use meridian_hw::store::{self, Kind};
 use meridian_hw::{monitor, patch, recovery};
 
 /// A running session. Dropping it cancels, and returns once every monitor is put back.
-pub struct Job {
-    events: Receiver<Event>,
-    commands: Sender<Command>,
+pub struct Job<E = Event, C = Command> {
+    events: Receiver<E>,
+    commands: Sender<C>,
     cancel: Arc<AtomicBool>,
+    /// `None` once the result was taken.
     thread: Option<JoinHandle<Result<Ending>>>,
 }
 
 impl Job {
     pub fn start(plan: Plan, demo: bool) -> Self {
-        let (events, inbox) = channel();
-        let (answers, commands) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ch = Channels {
-            events,
-            commands,
-            cancel: cancel.clone(),
-        };
-        let thread = thread::spawn(move || {
-            let mut rig: Box<dyn Rig> = if demo {
-                let mut fake = FakeRig::two_displays();
-                fake.reading_time = Duration::from_millis(60);
-                #[cfg(debug_assertions)]
-                {
-                    fake.real_output = std::env::var("MERIDIAN_DEMO_OUTPUT").ok();
-                }
-                // Esc on a covered output stops the demo, as it stops a real run.
-                fake.cancel_after_scenes(None, ch.cancel.clone());
-                restore_kept(&fake, &plan.dirs);
-                Box::new(fake)
-            } else {
-                Box::new(HardwareRig::new(ch.cancel.clone()))
+        Self::spawn(move |events, commands, cancel| {
+            let mut rig = rig(demo, &plan.dirs, &cancel);
+            let ch = Channels {
+                events,
+                commands,
+                cancel,
             };
             run(&plan, rig.as_mut(), &ch)
-        });
-        Self {
-            events: inbox,
-            commands: answers,
-            cancel,
-            thread: Some(thread),
+        })
+    }
+}
+
+impl Job<eye::Event, eye::Command> {
+    pub fn by_eye(plan: eye::Plan, demo: bool) -> Self {
+        Self::spawn(move |events, commands, cancel| {
+            let mut rig = rig(demo, &plan.dirs, &cancel);
+            let ch = eye::Channels {
+                events,
+                commands,
+                cancel,
+            };
+            eye::run(&plan, rig.as_mut(), &ch)
+        })
+    }
+}
+
+fn rig(demo: bool, dirs: &Dirs, cancel: &Arc<AtomicBool>) -> Box<dyn Rig> {
+    if !demo {
+        return Box::new(HardwareRig::new(cancel.clone()));
+    }
+    let mut fake = FakeRig::two_displays();
+    fake.reading_time = Duration::from_millis(60);
+    #[cfg(debug_assertions)]
+    {
+        fake.real_output = std::env::var("MERIDIAN_DEMO_OUTPUT").ok();
+        if std::env::var_os("MERIDIAN_DEMO_ZERO").is_some() {
+            fake.zero_tries(2);
         }
     }
+    // Esc on a covered output stops the demo, as it stops a real run.
+    fake.cancel_after_scenes(None, cancel.clone());
+    restore_kept(&fake, dirs);
+    Box::new(fake)
+}
 
-    pub fn events(&self) -> Vec<Event> {
+impl<E: Send + 'static, C: Send + 'static> Job<E, C> {
+    fn spawn(work: impl FnOnce(Sender<E>, Receiver<C>, Arc<AtomicBool>) -> Result<Ending> + Send + 'static) -> Self {
+        let (sender, events) = channel();
+        let (commands, receiver) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        Self {
+            events,
+            commands,
+            cancel,
+            thread: Some(thread::spawn(move || work(sender, receiver, stop))),
+        }
+    }
+}
+
+impl<E, C> Job<E, C> {
+    pub fn events(&self) -> Vec<E> {
         self.events.try_iter().collect()
     }
 
-    pub fn send(&self, command: Command) {
+    pub fn send(&self, command: C) {
         let _ = self.commands.send(command);
     }
 
@@ -82,7 +112,7 @@ impl Job {
     }
 }
 
-impl Drop for Job {
+impl<E, C> Drop for Job<E, C> {
     fn drop(&mut self) {
         self.cancel();
         if let Some(t) = self.thread.take() {
@@ -97,7 +127,10 @@ fn restore_kept(fake: &FakeRig, dirs: &Dirs) {
     for (i, display) in fake.displays().iter().enumerate() {
         let history = store::history(&dirs.data, &display.key);
         let kept = history.iter().rfind(|r| r.kind == Kind::Calibration);
-        if let Some((brightness, gains)) = kept.and_then(|r| r.brightness.zip(r.gains)) {
+        let eye = store::by_eye(&dirs.data, &display.key);
+        let eye = eye.filter(|e| kept.is_none_or(|r| e.taken_at >= r.taken_at));
+        let measured = kept.and_then(|r| r.brightness.zip(r.gains));
+        if let Some((brightness, gains)) = eye.map(|e| (e.brightness, e.gains)).or(measured) {
             fake.panel(i).with(|m| {
                 m.preset = USER_2;
                 m.user_gains.insert(USER_2, gains);

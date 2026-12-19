@@ -7,6 +7,7 @@ pub mod argyll;
 pub mod color;
 pub mod ddc;
 pub mod edid;
+pub mod eye;
 pub mod gamut;
 pub mod goal;
 pub mod matching;

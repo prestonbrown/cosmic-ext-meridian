@@ -2,6 +2,7 @@
 //! through Argyll's `spotread`.
 
 pub mod argyll;
+pub mod eye;
 pub mod fake;
 pub mod hardware;
 pub mod monitor;

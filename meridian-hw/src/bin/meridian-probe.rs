@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use meridian_core::adjust::{Meter, WhiteConfig, adjust_display};
+use meridian_core::adjust::{Meter, MeterError, WhiteConfig, adjust_display};
+use meridian_core::argyll::spotread::Zeroing;
 use meridian_core::color::{Chromaticity, D50, D65, Xyz};
 use meridian_core::ddc::{DdcError, MonitorControl, PanelState, Snapshot, Vcp};
 use meridian_core::goal::Goal;
@@ -180,7 +181,7 @@ fn adjust(
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let begun = Instant::now();
-    let mut meter = SpotreadMeter::start(display_type, cancel.clone())?;
+    let mut meter = SpotreadMeter::start(display_type, cancel.clone(), &mut ask_on_terminal)?;
     println!("meter ready in {:.1} s", begun.elapsed().as_secs_f64());
     let screen = PatchScreen::open(connector, cancel)?;
     check_placement(&screen, &mut meter)?;
@@ -193,6 +194,20 @@ fn adjust(
     describe("after", meter.read()?, white);
     println!("total {:.1} s", begun.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// Asks on the terminal. False when nobody can answer.
+fn enter_pressed(question: &str) -> bool {
+    println!("{question}, then press Enter");
+    // A line typed before the question does not answer it.
+    let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
+    matches!(std::io::stdin().read_line(&mut String::new()), Ok(n) if n > 0)
+}
+
+fn ask_on_terminal(how: &Zeroing, _failed: bool) -> Result<(), MeterError> {
+    enter_pressed(&format!("Zero the meter: {how:?}"))
+        .then_some(())
+        .ok_or_else(|| MeterError::Failed("the meter was not zeroed".into()))
 }
 
 fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
@@ -213,14 +228,15 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
                     let now = Instant::now();
                     let (done, left) = (progress.fraction(now) * 100.0, progress.left_words(now));
                     println!("{at:6.1} s  {done:3.0}%  {left}. {}: {step:?}", names[display]);
-                    if matches!(step, Step::Place { .. }) {
-                        println!("Put the meter on {}, then press Enter", names[display]);
-                        // A line typed before the question does not answer it.
-                        let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
-                        match std::io::stdin().read_line(&mut String::new()) {
-                            Ok(n) if n > 0 => drop(answers.send(Command::Continue)),
-                            _ => stop.store(true, Ordering::Relaxed),
-                        }
+                    let question = match step {
+                        Step::Place { .. } => format!("Put the meter on {}", names[display]),
+                        Step::Zero { how, .. } => format!("Zero the meter: {how:?}"),
+                        _ => continue,
+                    };
+                    if enter_pressed(&question) {
+                        let _ = answers.send(Command::Continue);
+                    } else {
+                        stop.store(true, Ordering::Relaxed);
                     }
                 }
                 Event::Review(records) => {
@@ -275,7 +291,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Read { count, display_type } => {
-            let mut meter = SpotreadMeter::start(&display_type, cancel)?;
+            let mut meter = SpotreadMeter::start(&display_type, cancel, &mut ask_on_terminal)?;
             for _ in 0..count {
                 let t = Instant::now();
                 let xyz = meter.read()?;
@@ -345,6 +361,7 @@ fn main() -> Result<()> {
                 matching: displays.len() > 1,
                 displays,
                 patches,
+                zero_first: false,
                 dirs: Dirs::standard().context("no home directory")?,
             };
             calibrate(plan, keep, cancel)?;

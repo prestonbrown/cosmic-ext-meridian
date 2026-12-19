@@ -3,9 +3,12 @@
 
 use std::collections::VecDeque;
 
+use meridian_core::eye::Look;
+use meridian_hw::eye::Setting;
 use meridian_hw::session::Command;
 
 use crate::Message;
+use crate::eye::{Press, Show};
 
 /// With `MERIDIAN_DEMO_INTERRUPTED` set, the first simulated display has a recovery file that
 /// cannot be read.
@@ -14,6 +17,15 @@ pub fn leave_damaged_recovery(dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join("SIM-WIDE-SIM-1.json"), "{");
     }
+}
+
+/// The output that stands in for a simulated display's, from
+/// `MERIDIAN_DEMO_OUTPUTS="SIM-1=HEADLESS-1 SIM-2=HEADLESS-2"`.
+pub fn real_output(connector: &str) -> String {
+    let pairs = std::env::var("MERIDIAN_DEMO_OUTPUTS").unwrap_or_default();
+    let found = pairs.split_whitespace().filter_map(|p| p.split_once('='));
+    let mut found = found.filter(|(sim, _)| *sim == connector);
+    found.next().map_or(connector, |(_, real)| real).to_string()
 }
 
 pub struct Script(VecDeque<String>);
@@ -42,6 +54,17 @@ impl Script {
             "start" => Message::WarmedUp,
             "check" => Message::Check(0),
             "results" => Message::Results(0),
+            "eye" => Message::ByEye,
+            "first" => Message::Beside(0),
+            "second" => Message::Beside(1),
+            "gray" => Message::Eye(Press::Show(Show::Gray)),
+            "picture" => Message::Eye(Press::Show(Show::Photo)),
+            "cooler" => Message::Eye(Press::Move(Setting {
+                look: Look { warmth: -8, green: 0 },
+                brightness: 60,
+            })),
+            "same" => Message::Eye(Press::Keep),
+            "different" => Message::Eye(Press::Undo),
             "recover" => Message::Recover,
             "accept" => Message::KeepCurrent,
             goal => Message::Goal(

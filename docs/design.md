@@ -79,8 +79,11 @@ not an option; phase 2 is a patched compositor we carry ourselves.
   visibly green. Fixing that is the core job.
 - `spotread` takes about 5 seconds to start, so the app keeps one session open. With
   `ARGYLL_NOT_INTERACTIVE` set it runs over plain pipes, acting on a key at each newline.
-- A full Vivid run on the U4025QW with the Spyder 5 hanging near the glass took 9 min 41 s
+- A full Vivid run on the U4025QW with the Spyder 5 took 9 min 41 s
   with 90 patches: white 0.0016 u'v' from D65 at 158 cd/m², ΔE2000 0.21 average, 0.50 worst.
+- The U4025QW's sRGB preset has a fixed white 0.0080 u'v' from D65, on the green side.
+- Both runs had the Spyder hanging slightly off the glass. The numbers are provisional until
+  they are measured again with it flush.
 - `dispread -dweb` crashes in the Ubuntu build of Argyll 3.3.0.
 - cosmic-comp offers the layer shell only to apps outside a sandbox.
 - A Spyder 5 reading in complete darkness takes about 20 seconds and returns zero.

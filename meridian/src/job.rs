@@ -39,6 +39,8 @@ impl Job {
                 {
                     fake.real_output = std::env::var("MERIDIAN_DEMO_OUTPUT").ok();
                 }
+                // Esc on a covered output stops the demo, as it stops a real run.
+                fake.cancel_after_scenes(None, ch.cancel.clone());
                 restore_kept(&fake, &plan.dirs);
                 Box::new(fake)
             } else {

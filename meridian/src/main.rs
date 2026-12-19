@@ -306,6 +306,10 @@ impl cosmic::Application for App {
         } else {
             (Dirs::standard(), Settings::path())
         };
+        #[cfg(debug_assertions)]
+        if flags.demo {
+            demo::leave_damaged_recovery(&demo_root.join("restore"));
+        }
         let mut notice = dirs.is_none().then(|| "No home directory was found.".to_string());
         let settings = match settings_path.as_deref().map(Settings::load) {
             Some(Ok(s)) => s,
@@ -516,7 +520,7 @@ impl cosmic::Application for App {
                 self.recovery_failed = result.is_err();
                 self.notice = Some(match result {
                     Ok(()) => "Your monitor settings are back as they were.".into(),
-                    Err(e) => e,
+                    Err(e) => format!("Not everything could be put back: {e}"),
                 });
                 return self.look_for_displays();
             }
@@ -653,10 +657,11 @@ impl App {
             buttons.push(back.on_press_maybe(idle.then_some(Message::Recover)).into());
             page.push(
                 ui::section()
-                    .add(ui::item(
-                        format!("A calibration of {} was interrupted", names.join(" and ")),
-                        widget::row::with_children(buttons).spacing(8),
-                    ))
+                    .add(
+                        ui::item::builder("Interrupted calibration")
+                            .description(names.join(" and "))
+                            .control(widget::row::with_children(buttons).spacing(8)),
+                    )
                     .into(),
             );
         }

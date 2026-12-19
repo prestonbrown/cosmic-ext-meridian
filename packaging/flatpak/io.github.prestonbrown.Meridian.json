@@ -20,9 +20,9 @@
       "buildsystem": "simple",
       "build-commands": [
         "make -C jam CC='cc -std=gnu89 -w' jam0",
-        "cd jam && ./jam0",
+        "cd jam && ./jam0 -sCC='cc -std=gnu89 -w'",
         "install -d build-tools && find jam -name jam -type f -perm -u+x -exec cp {} build-tools/jam \\;",
-        "for f in Jamtop; do echo 'CCFLAGS += -std=gnu17 -w ;' >> $f; done",
+        "echo 'CCFLAGS += -std=gnu17 -w ;' >> Jamtop",
         "PATH=$PWD/build-tools:$PATH NUMBER_OF_PROCESSORS=$FLATPAK_BUILDER_N_JOBS sh makeall.sh",
         "for t in spotread targen colprof xicclu oeminst; do install -Dm755 $(find . -name $t -type f -perm -u+x | head -1) /app/bin/$t; done",
         "install -Dm644 License.txt /app/share/licenses/argyll/License.txt"
@@ -49,6 +49,7 @@
         "env": { "CARGO_HOME": "/run/build/meridian/cargo", "CARGO_NET_OFFLINE": "true" }
       },
       "build-commands": [
+        "printf '\\n[source.libcosmic-default]\\ngit = \"https://github.com/pop-os/libcosmic\"\\nreplace-with = \"vendored-sources\"\\n' >> cargo/config",
         "cargo build --locked --release -p meridian",
         "install -Dm755 target/release/meridian /app/bin/meridian",
         "install -Dm644 packaging/io.github.prestonbrown.Meridian.svg -t /app/share/icons/hicolor/scalable/apps",

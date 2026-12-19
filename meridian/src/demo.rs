@@ -7,6 +7,15 @@ use meridian_hw::session::Command;
 
 use crate::Message;
 
+/// With `MERIDIAN_DEMO_INTERRUPTED` set, the first simulated display has a recovery file that
+/// cannot be read.
+pub fn leave_damaged_recovery(dir: &std::path::Path) {
+    if std::env::var_os("MERIDIAN_DEMO_INTERRUPTED").is_some() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("SIM-WIDE.json"), "{");
+    }
+}
+
 pub struct Script(VecDeque<String>);
 
 impl Script {
@@ -30,6 +39,8 @@ impl Script {
             "calibrate" => Message::Calibrate(None),
             "start" => Message::WarmedUp,
             "check" => Message::Check(0),
+            "recover" => Message::Recover,
+            "accept" => Message::KeepCurrent,
             goal => Message::Goal(
                 ["vivid", "accurate", "photo", "print"]
                     .iter()

@@ -7,6 +7,8 @@ id=io.github.prestonbrown.Meridian
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 cargo build --locked --release -p meridian
 mkdir -p dist
+# The newest glibc symbol in the binary is the oldest glibc it runs on.
+glibc=$(objdump -T target/release/meridian | grep -oP 'GLIBC_\K2\.[0-9]+' | sort -V | tail -1)
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -27,7 +29,7 @@ Version: $version
 Section: graphics
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.39), libxkbcommon0, libwayland-client0, argyll, xdg-utils
+Depends: libc6 (>= $glibc), libxkbcommon0, libwayland-client0, argyll, xdg-utils
 Maintainer: Preston Brown <pbrown@brown-house.net>
 Homepage: https://github.com/prestonbrown/meridian
 Description: Display calibration for the COSMIC desktop

@@ -359,6 +359,7 @@ fn main() -> Result<()> {
                 goal,
                 target,
                 matching: displays.len() > 1,
+                as_seen: false,
                 displays,
                 patches,
                 zero_first: false,

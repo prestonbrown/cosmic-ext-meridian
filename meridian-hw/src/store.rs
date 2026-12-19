@@ -1,11 +1,13 @@
 //! What Meridian remembers about each display: one file per calibration or check, each with
 //! its own time. Everything the app shows about the past is rebuilt from these files.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use meridian_core::color::{Chromaticity, Xyz};
+use meridian_core::ddc::PanelState;
 use meridian_core::goal::{Goal, Target};
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +68,9 @@ pub struct Record {
     pub patches: usize,
     /// Names of the displays this one was matched with.
     pub matched_with: Vec<String>,
+    /// Aimed at what looked the same to the user, not at the same readings.
+    #[serde(default)]
+    pub as_seen: bool,
 }
 
 impl Record {
@@ -106,11 +111,12 @@ fn write(dir: &Path, display: &str, name: &str, record: &impl Serialize) -> io::
     Ok(path)
 }
 
-/// Every file in `dir` that holds a `T`. The other kinds lack its fields.
-fn read_all<T: for<'a> Deserialize<'a>>(dir: &Path) -> Vec<T> {
+/// Every readable file in `dir` whose name ends in one of `kinds`.
+fn read_all<T: for<'a> Deserialize<'a>>(dir: &Path, kinds: &[&str]) -> Vec<T> {
     let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    let wanted = |name: &str| kinds.iter().any(|k| name.ends_with(k));
     files
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter(|e| e.file_name().to_str().is_some_and(wanted))
         .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
         .collect()
 }
@@ -125,6 +131,18 @@ pub struct ByEye {
     pub brightness: u16,
     /// `None` in a mode that fixes them.
     pub gains: Option<[u16; 3]>,
+    #[serde(default)]
+    pub pair: Option<Pair>,
+}
+
+/// Two displays set so that they looked the same to the user. Measured again like this, they
+/// tell how the readings differ when they do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pair {
+    /// The key of the display that looked right.
+    pub beside: String,
+    pub beside_state: PanelState,
+    pub state: PanelState,
 }
 
 pub fn add_by_eye(dir: &Path, display: &str, record: &ByEye) -> io::Result<PathBuf> {
@@ -133,13 +151,34 @@ pub fn add_by_eye(dir: &Path, display: &str, record: &ByEye) -> io::Result<PathB
 
 /// The last time this display was matched by eye.
 pub fn by_eye(dir: &Path, display: &str) -> Option<ByEye> {
-    let all = read_all::<ByEye>(&dir.join(display));
-    all.into_iter().max_by_key(|r| r.taken_at)
+    by_eyes(dir, display).into_iter().max_by_key(|r| r.taken_at)
+}
+
+fn by_eyes(dir: &Path, display: &str) -> Vec<ByEye> {
+    read_all(&dir.join(display), &["-eye.json"])
+}
+
+/// What the user last matched by eye among these displays, by the key of the display that was
+/// moved. All of them were compared with the same one.
+pub fn seen_alike(dir: &Path, displays: &[&str]) -> BTreeMap<String, Pair> {
+    let mut all: Vec<(u64, &str, Pair)> = Vec::new();
+    for display in displays {
+        let pairs = by_eyes(dir, display).into_iter();
+        let pairs = pairs.filter_map(|e| Some((e.taken_at, *display, e.pair?)));
+        all.extend(pairs.filter(|(_, _, p)| displays.contains(&p.beside.as_str())));
+    }
+    all.sort_by_key(|(taken_at, ..)| *taken_at);
+    let Some(beside) = all.last().map(|(_, _, p)| p.beside.clone()) else {
+        return BTreeMap::new();
+    };
+    // Later ones replace earlier ones.
+    let same = all.into_iter().filter(|(_, d, p)| p.beside == beside && *d != beside);
+    same.map(|(_, display, pair)| (display.to_string(), pair)).collect()
 }
 
 /// Every readable calibration and check of a display, oldest first.
 pub fn history(dir: &Path, display: &str) -> Vec<Record> {
-    let mut all: Vec<Record> = read_all(&dir.join(display));
+    let mut all: Vec<Record> = read_all(&dir.join(display), &["-calibration.json", "-check.json"]);
     all.sort_by_key(|r| r.taken_at);
     all
 }
@@ -167,6 +206,7 @@ pub(crate) fn sample(taken_at: u64, kind: Kind) -> Record {
         meter_type: "e".into(),
         patches: 90,
         matched_with: vec![],
+        as_seen: false,
     }
 }
 
@@ -186,13 +226,58 @@ mod tests {
                 beside: Some(beside.into()),
                 brightness: 40,
                 gains: None,
+                pair: None,
             };
             add_by_eye(&dir, "A", &eye).unwrap();
         }
+        add(&dir, "B", &sample(1, Kind::Calibration)).unwrap();
+        assert_eq!(by_eye(&dir, "B"), None);
         assert_eq!(by_eye(&dir, "A").unwrap().beside.as_deref(), Some("new"));
         let times: Vec<u64> = history(&dir, "A").iter().map(|r| r.taken_at).collect();
         assert_eq!(times, [900_000_000, 1_900_000_000]);
-        assert!(history(&dir, "B").is_empty());
+        assert!(history(&dir, "C").is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_newest_match_by_eye_decides_which_display_the_others_follow() {
+        let dir = std::env::temp_dir().join(format!("meridian-seen-{}", std::process::id()));
+        let state = |brightness| PanelState {
+            preset: 0x0C,
+            brightness,
+            contrast: 75,
+            gains: [100; 3],
+        };
+        // (display, taken at, beside)
+        let made = [
+            ("A", 10, Some("B")),
+            ("B", 20, Some("A")),
+            ("C", 15, Some("A")),
+            ("C", 18, Some("A")),
+            ("C", 30, None),
+            ("A", 40, Some("AWAY")),
+        ];
+        for (display, taken_at, beside) in made {
+            let eye = ByEye {
+                taken_at,
+                beside: None,
+                brightness: 1,
+                gains: None,
+                pair: beside.map(|b| Pair {
+                    beside: b.into(),
+                    beside_state: state(50),
+                    state: state(taken_at as u16),
+                }),
+            };
+            add_by_eye(&dir, display, &eye).unwrap();
+        }
+        let seen = seen_alike(&dir, &["A", "B", "C"]);
+        let shown: Vec<_> = seen
+            .iter()
+            .map(|(d, p)| (d.as_str(), p.beside.as_str(), p.state.brightness))
+            .collect();
+        assert_eq!(shown, [("B", "A", 20), ("C", "A", 18)]);
+        assert!(seen_alike(&dir, &["C"]).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }

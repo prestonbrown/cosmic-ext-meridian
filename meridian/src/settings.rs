@@ -32,6 +32,8 @@ pub struct Custom {
 pub struct Settings {
     pub goal: Goal,
     pub matching: bool,
+    /// Matching follows the last match by eye.
+    pub as_seen: bool,
     pub thorough: bool,
     /// By goal name.
     custom: BTreeMap<String, Custom>,
@@ -44,6 +46,7 @@ impl Default for Settings {
         Self {
             goal: Goal::Accurate,
             matching: true,
+            as_seen: true,
             thorough: false,
             custom: BTreeMap::new(),
             meter_types: BTreeMap::new(),

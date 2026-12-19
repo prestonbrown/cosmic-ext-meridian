@@ -7,11 +7,11 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use meridian_core::ddc::{MonitorControl, Snapshot, Vcp};
+use meridian_core::ddc::{MonitorControl, PanelState, Snapshot, Vcp};
 use meridian_core::eye::Look;
 
 use crate::session::{Dirs, DisplayPlan, Ending, Rig, SRGB_PRESET, capture, now, restore_leftovers};
-use crate::store::{self, ByEye};
+use crate::store::{self, ByEye, Pair};
 use crate::{recovery, session};
 
 #[derive(Debug, Clone)]
@@ -97,6 +97,8 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
 fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usize, Snapshot)>) -> Result<Ending> {
     let mut records = Vec::new();
     let mut beside = Beside::new(plan, rig);
+    // How the display that looks right stands, once the first one is matched to it.
+    let mut beside_state = None;
     for (index, display) in plan.displays.iter().enumerate() {
         let cannot = || {
             format!(
@@ -126,6 +128,10 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
             None => Ok(()),
         };
         let (setting, ended) = follow(&mut control, gains, start, &mut set_beside, ch)?;
+        if let Some(b) = &mut beside {
+            beside_state = PanelState::read(&mut b.control).ok();
+        }
+        let pair = beside_state.zip(PanelState::read(&mut control).ok());
         records.push((
             display,
             ByEye {
@@ -133,6 +139,11 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
                 beside: Some(plan.beside.sized_name()),
                 brightness: setting.brightness,
                 gains: gains.map(|g| setting.look.gains(g)),
+                pair: pair.map(|(beside_state, state)| Pair {
+                    beside: plan.beside.key.clone(),
+                    beside_state,
+                    state,
+                }),
             },
         ));
         // A change now would undo the match just made.
@@ -147,6 +158,7 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
                     beside: None,
                     brightness,
                     gains: (original.preset != SRGB_PRESET).then_some(original.gains),
+                    pair: None,
                 },
             ));
         }
@@ -224,8 +236,6 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::channel;
-
-    use meridian_core::ddc::PanelState;
 
     use super::*;
     use crate::fake::FakeRig;
@@ -318,6 +328,12 @@ mod tests {
             assert_eq!(result.is_ok(), kept);
             let brightness = if kept { 91 } else { before.brightness };
             assert_eq!(state(&rig, 0), PanelState { brightness, ..before }, "{name}");
+            let keys = [plan.beside.key.as_str(), plan.displays[0].key.as_str()];
+            let seen = store::seen_alike(&plan.dirs.data, &keys);
+            assert_eq!(seen.len(), usize::from(kept));
+            if let Some(pair) = seen.get(&plan.displays[0].key) {
+                assert_eq!((pair.beside_state, pair.state), (state(&rig, 0), state(&rig, 1)));
+            }
             let record = store::by_eye(&plan.dirs.data, &plan.beside.key);
             assert_eq!(
                 record.map(|r| (r.brightness, r.beside)),

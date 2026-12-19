@@ -63,6 +63,7 @@ enum Message {
     Meter(Result<Option<MeterInfo>, String>),
     Goal(usize),
     Matching(bool),
+    AsSeen(bool),
     Expert,
     Help,
     White(usize),
@@ -145,6 +146,8 @@ struct App {
     states: States,
     /// They may be set differently by now.
     stale: bool,
+    /// The connected displays were matched by eye in a way a calibration can follow.
+    seen_alike: bool,
     setups: Vec<Setup>,
     setup_name: String,
     /// A setup is being read or put in place.
@@ -213,6 +216,8 @@ impl App {
                 d.history = store::history(&dirs.data, &d.plan.key);
                 d.by_eye = store::by_eye(&dirs.data, &d.plan.key);
             }
+            let keys: Vec<&str> = self.displays.iter().map(|d| d.plan.key.as_str()).collect();
+            self.seen_alike = !store::seen_alike(&dirs.data, &keys).is_empty();
             match setup::load(&dirs.data) {
                 Ok(all) => self.setups = all,
                 Err(e) => self.notice = Some(format!("Your setups could not be read: {e}")),
@@ -277,6 +282,7 @@ impl App {
             goal: self.settings.goal,
             target: self.settings.target(),
             matching: self.settings.matching && displays.len() > 1,
+            as_seen: self.settings.as_seen,
             displays,
             patches: self.settings.patches(),
             zero_first: self.meter.as_ref().is_some_and(MeterInfo::zeroes_first),
@@ -503,6 +509,7 @@ impl cosmic::Application for App {
             wl_outputs: Vec::new(),
             states: States::new(),
             stale: false,
+            seen_alike: false,
             setups: Vec::new(),
             setup_name: String::new(),
             switching: false,
@@ -599,6 +606,10 @@ impl cosmic::Application for App {
             }
             Message::Matching(on) => {
                 self.settings.matching = on;
+                self.save_settings();
+            }
+            Message::AsSeen(on) => {
+                self.settings.as_seen = on;
                 self.save_settings();
             }
             Message::Expert => self.expert = !self.expert,
@@ -1090,6 +1101,13 @@ impl App {
                     .description("Brightness and white will match. The display with more color will stay more vivid.");
             }
             section = section.add(item.toggler(s.matching, Message::Matching));
+            if s.matching && self.seen_alike {
+                section = section.add(
+                    ui::item::builder("Follow my match by eye")
+                        .description("Calibrating aims at what looked the same to you, not at equal readings.")
+                        .toggler(s.as_seen, Message::AsSeen),
+                );
+            }
         }
         section.into()
     }

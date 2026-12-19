@@ -22,7 +22,7 @@ use crate::argyll::{self, ProfileKind};
 use crate::patch::{Desk, Scene};
 use crate::progress::{Later, Pace, Progress, Work};
 use crate::spotread::Ask;
-use crate::store::{Accuracy, Checked, Kind, Record};
+use crate::store::{Accuracy, Checked, Kind, Pair, Record};
 use crate::{recovery, store};
 
 /// The MCCS color preset for sRGB.
@@ -110,6 +110,8 @@ pub struct Plan {
     pub target: Target,
     /// Hold every display to what all of them can reach.
     pub matching: bool,
+    /// Match what the user matched by eye, where they did.
+    pub as_seen: bool,
     pub displays: Vec<DisplayPlan>,
     pub patches: usize,
     /// The meter finds its zero at every start, so that comes before it is put in place.
@@ -210,6 +212,13 @@ struct Session<'a> {
     current: usize,
     /// Each display's white when it was first measured.
     before: BTreeMap<usize, Xyz>,
+    /// By the key of the display that was moved by eye: how the two stood when they looked the
+    /// same.
+    alike: BTreeMap<String, Pair>,
+    /// Each display's white when it stood like that, by key.
+    seen: BTreeMap<String, Xyz>,
+    /// The final white of each display that is done, by key.
+    reached: BTreeMap<String, Xyz>,
     /// Displays still to come after the current one.
     queued: usize,
     pace: Pace,
@@ -233,7 +242,16 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
     restore_leftovers(rig, &plan.displays, &plan.dirs.recovery)?;
     let work = plan.dirs.data.join(format!("work-{}", std::process::id()));
     let mut snapshots = Vec::new();
+    let alike = if plan.matching && plan.as_seen && plan.kind == Kind::Calibration {
+        let keys: Vec<&str> = plan.displays.iter().map(|d| d.key.as_str()).collect();
+        store::seen_alike(&plan.dirs.data, &keys)
+    } else {
+        BTreeMap::new()
+    };
     let mut session = Session {
+        alike,
+        seen: BTreeMap::new(),
+        reached: BTreeMap::new(),
         plan,
         ch,
         current: 0,
@@ -512,6 +530,11 @@ impl Session<'_> {
         snapshots: &mut Vec<(usize, Snapshot)>,
     ) -> Result<Vec<Finished>> {
         let mut queue: VecDeque<usize> = (0..self.plan.displays.len()).collect();
+        // The others are aimed at what it reaches, so the one that looked right goes first.
+        let first = self.alike.values().next().map(|p| p.beside.clone());
+        queue
+            .make_contiguous()
+            .sort_by_key(|i| first.as_ref() != Some(&self.plan.displays[*i].key));
         let mut capabilities: Vec<DisplayCapability> = Vec::new();
         let mut finished: Vec<Finished> = Vec::new();
         while let Some(index) = queue.pop_front() {
@@ -525,22 +548,29 @@ impl Session<'_> {
                 finished.push(self.check(index, &mut station, &mut meter)?);
                 continue;
             }
-            let (white, max) = self.adjust(index, &mut station, &mut meter, target, snapshots)?;
-            let mut target = target;
+            let (white, max, aim) = self.adjust(index, &mut station, &mut meter, target, snapshots)?;
+            self.reached.insert(display.key.clone(), white);
+            // How much brighter than the others this one must read to look like them.
+            let brighter = aim.luminance / target.luminance;
+            let mut target = Target {
+                luminance: target.luminance,
+                ..aim
+            };
             if self.plan.matching {
                 capabilities.retain(|c| c.id != display.key);
                 capabilities.push(DisplayCapability {
                     id: display.key.clone(),
-                    max_luminance: max,
+                    max_luminance: max / brighter,
                 });
                 // Within 2% two displays look equally bright.
                 let shared = shared_target(self.plan.target, &capabilities).target;
                 if shared.luminance < target.luminance * 0.98 {
                     queue.extend(finished.drain(..).map(|f| f.index));
                     self.queued = queue.len();
-                    target = shared;
+                    target.luminance = shared.luminance;
                 }
             }
+            target.luminance *= brighter;
             finished.push(self.characterize(index, &mut station, &mut meter, target, white, work)?);
         }
         finished.sort_by_key(|f| f.index);
@@ -647,6 +677,8 @@ impl Session<'_> {
     }
 
     /// Brings the display to the target. Returns its white and the most it can reach.
+    /// Brings the display to the target, or to what looks the same as a display that is done.
+    /// Returns its white, the brightest it can be, and what was aimed for.
     fn adjust(
         &mut self,
         index: usize,
@@ -654,7 +686,7 @@ impl Session<'_> {
         meter: &mut Box<dyn Meter>,
         target: Target,
         snapshots: &mut Vec<(usize, Snapshot)>,
-    ) -> Result<(Xyz, f64)> {
+    ) -> Result<(Xyz, f64, Target)> {
         let progress = self.step(Step::Adjust)?;
         let mut scene = self.scene(
             [255; 3],
@@ -664,26 +696,42 @@ impl Session<'_> {
         scene.progress = Some(progress);
         station.screen.show(scene)?;
         let Some(control) = station.control.as_mut() else {
-            return self.guide(station, meter, target);
+            let (white, max) = self.guide(station, meter, target)?;
+            return Ok((white, max, target));
         };
         if !snapshots.iter().any(|(i, _)| *i == index) {
             // A monitor without all of these controls is adjusted by hand.
             let (dir, display) = (&self.plan.dirs.recovery, &self.plan.displays[index]);
             if capture(control, index, display, dir, snapshots)?.is_none() {
-                return self.guide(station, meter, target);
+                let (white, max) = self.guide(station, meter, target)?;
+                return Ok((white, max, target));
             }
         }
+        let slot = snapshots.iter().find(|(i, _)| *i == index).and_then(|(_, s)| s.slot());
+        let key = &self.plan.displays[index].key;
+        let stood = self.alike.iter().find_map(|(moved, pair)| match () {
+            () if moved == key => Some(pair.state),
+            () if pair.beside == *key => Some(pair.beside_state),
+            () => None,
+        });
+        if let Some(stood) = stood
+            && !self.seen.contains_key(key)
+            && let Some(white) = white_at(control, meter, stood, slot)?
+        {
+            self.seen.insert(key.clone(), white);
+        }
+        let target = self.looks_alike(key, target).unwrap_or(target);
         // An sRGB mode limits the gamut inside the monitor, but fixes its own white.
         if target.gamut == Gamut::Srgb {
             control.set(Vcp::Preset, SRGB_PRESET)?;
             if control.get(Vcp::Preset)? == SRGB_PRESET {
                 let l = adjust_luminance(control, meter, target.luminance, 100)?;
-                return Ok((l.measured, l.max));
+                return Ok((l.measured, l.max, target));
             }
         }
-        let slot = snapshots.iter().find(|(i, _)| *i == index).and_then(|(_, s)| s.slot());
         let Some(slot) = slot else {
-            return self.guide(station, meter, target);
+            let (white, max) = self.guide(station, meter, target)?;
+            return Ok((white, max, target));
         };
         control.set(Vcp::Preset, slot.preset)?;
         let r = adjust_display(
@@ -694,7 +742,25 @@ impl Session<'_> {
             true,
             WhiteConfig::default(),
         )?;
-        Ok((r.measured, r.luminance.max))
+        Ok((r.measured, r.luminance.max, target))
+    }
+
+    /// The target for a display that was matched by eye with one that is done: what that one
+    /// reads now, with the difference there was when the two looked the same.
+    fn looks_alike(&self, display: &str, target: Target) -> Option<Target> {
+        let beside = &self.alike.get(display)?.beside;
+        let (done, stood) = (self.reached.get(beside)?, self.seen.get(beside)?);
+        let this = self.seen.get(display)?;
+        let aim = Xyz::new(
+            done.x * this.x / stood.x,
+            done.y * this.y / stood.y,
+            done.z * this.z / stood.z,
+        );
+        Some(Target {
+            white: aim.chromaticity(),
+            luminance: aim.y,
+            ..target
+        })
     }
 
     /// For displays Meridian cannot control: live readings while the user turns the knobs.
@@ -802,6 +868,7 @@ impl Session<'_> {
             profile: installed,
             meter_type: display.meter_type.clone(),
             patches: total,
+            as_seen: self.looks_alike(&display.key, target).is_some(),
             matched_with: if self.plan.matching {
                 others.map(|d| d.name.clone()).collect()
             } else {
@@ -909,6 +976,28 @@ impl Session<'_> {
     }
 }
 
+/// The white of a monitor set as it once was. `None` when it cannot be set that way: `slot`
+/// is the one preset whose gains can be written and put back.
+fn white_at(
+    control: &mut Box<dyn MonitorControl>,
+    meter: &mut Box<dyn Meter>,
+    state: PanelState,
+    slot: Option<UserSlot>,
+) -> Result<Option<Xyz>> {
+    let contrast = control.get(Vcp::Contrast)?;
+    control.set(Vcp::Preset, state.preset)?;
+    if slot.is_some_and(|s| s.preset == state.preset) {
+        control.set_gains(state.gains)?;
+    }
+    control.settle();
+    control.set(Vcp::Brightness, state.brightness)?;
+    control.set(Vcp::Contrast, state.contrast)?;
+    let same = PanelState::read(control)?.looks_like(&state);
+    let white = if same { Some(meter.read()?) } else { None };
+    control.set(Vcp::Contrast, contrast)?;
+    Ok(white)
+}
+
 /// Copies a file so that the new name never holds part of it.
 fn install(from: &Path, to: &Path, added: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
@@ -935,6 +1024,7 @@ fn settings(station: &mut Station) -> (Option<u16>, Option<u16>, Option<[u16; 3]
 mod tests {
     use super::*;
     use crate::fake::FakeRig;
+    use meridian_core::color::D65;
     use std::sync::mpsc::channel;
     use std::thread::JoinHandle;
 
@@ -966,6 +1056,7 @@ mod tests {
             goal,
             target: goal.target(),
             matching: true,
+            as_seen: true,
             displays: rig.displays(),
             patches: 60,
             zero_first: false,
@@ -1205,6 +1296,90 @@ mod tests {
             assert!(h[0].primaries.is_some(), "no full red, green and blue were measured");
             assert_eq!(recovery::load(&run.dirs.recovery, &d).unwrap(), None);
         }
+    }
+
+    /// Sets both displays, as a match by eye that chose the second one as right would leave them.
+    fn matched_by_eye(rig: &FakeRig, dirs: &Dirs, state: PanelState, beside_state: PanelState) {
+        let displays = rig.displays();
+        let eye = store::ByEye {
+            taken_at: 1,
+            beside: Some(displays[1].name.clone()),
+            brightness: state.brightness,
+            gains: Some(state.gains),
+            pair: Some(Pair {
+                beside: displays[1].key.clone(),
+                beside_state,
+                state,
+            }),
+        };
+        store::add_by_eye(&dirs.data, &displays[0].key, &eye).unwrap();
+    }
+
+    fn user_2(brightness: u16, gains: [u16; 3]) -> PanelState {
+        PanelState {
+            preset: 0x0C,
+            brightness,
+            contrast: 75,
+            gains,
+        }
+    }
+
+    fn white_when(rig: &FakeRig, i: usize, state: PanelState) -> Xyz {
+        rig.panel(i).with(|m| {
+            let mut m = m.clone();
+            (m.preset, m.brightness) = (state.preset, state.brightness);
+            m.user_gains.insert(state.preset, state.gains);
+            m.white()
+        })
+    }
+
+    #[test]
+    fn a_match_by_eye_carries_over_to_the_next_calibration() {
+        // The last case needs more than the first display has, so the second one comes down.
+        for (name, state, target, wanted) in [
+            ("seen", user_2(60, [100, 90, 80]), 120.0, 120.0),
+            ("seen-dim", user_2(100, [100, 90, 80]), 230.0, 0.0),
+        ] {
+            let rig = FakeRig::two_displays();
+            let mut p = plan(&rig, Goal::Vivid, dirs(name));
+            p.target.luminance = target;
+            let beside = user_2(50, [100, 99, 100]);
+            matched_by_eye(&rig, &p.dirs, state, beside);
+            let stood = [white_when(&rig, 0, state), white_when(&rig, 1, beside)];
+            let displays = p.displays.clone();
+            let run = play(rig, p, Command::Keep, None);
+            assert_eq!(*run.result.as_ref().unwrap(), Ending::Kept);
+            let now = [0, 1].map(|i| run.rig.panel(i).with(|m| m.white()));
+            let ratio = |[a, b]: [Xyz; 2]| [a.x / b.x, a.y / b.y, a.z / b.z];
+            for (is, was) in ratio(now).iter().zip(ratio(stood)) {
+                assert!((is / was - 1.0).abs() < 0.04, "{name}: {now:?} {stood:?}");
+            }
+            assert!(now[1].chromaticity().delta_uv(D65) < 0.004, "{name}: {now:?}");
+            if wanted > 0.0 {
+                assert!((now[1].y - wanted).abs() < 4.0, "{name}: {now:?}");
+            } else {
+                assert!(now[1].y < target * 0.95, "{name}: {now:?}");
+            }
+            assert_eq!(run.rig.panel(0).with(|m| m.contrast), 75);
+            for (d, as_seen) in displays.iter().zip([true, false]) {
+                let h = store::history(&run.dirs.data, &d.key);
+                assert_eq!(h[0].as_seen, as_seen);
+                assert!(h[0].white_on_target(), "{name}: {:?}", h[0].delta_uv);
+                let reached = h[0].white.y / h[0].target.luminance;
+                assert!((reached - 1.0).abs() < 0.04, "{name}: {reached}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_by_eye_is_left_alone_when_it_is_not_wanted() {
+        let rig = FakeRig::two_displays();
+        let mut p = plan(&rig, Goal::Vivid, dirs("unseen"));
+        p.as_seen = false;
+        matched_by_eye(&rig, &p.dirs, user_2(60, [100, 90, 80]), user_2(50, [100, 99, 100]));
+        let run = play(rig, p, Command::Keep, None);
+        let [a, b] = [0, 1].map(|i| run.rig.panel(i).with(|m| m.white()));
+        assert!(a.chromaticity().delta_uv(b.chromaticity()) < 0.004, "{a:?} {b:?}");
     }
 
     #[test]

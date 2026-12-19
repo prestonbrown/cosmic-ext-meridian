@@ -199,6 +199,24 @@ A display in its sRGB mode stays in it, so there only the brightness moves.
 
 A Flatpak cannot cover the displays. There the controls are in the window.
 
+The record holds how both displays were set. A later matching run goes to the display that looked
+right first, sets each display that way once more and reads its white. The other display is then
+aimed at what the first one reached, times the ratio of those two readings. This follows the eye
+whatever the meter misreads about a panel, and also when the first display is in a mode whose
+white is fixed. The newest match decides. A switch turns this off.
+
+### Setups
+
+Named monitor settings for all displays, in `setups.json` beside the history. Using one sets every
+connected display it names, or none: settings are saved first and put back on any failure. A gain
+is written only in the preset where the monitor is known to keep it.
+
+### Status
+
+Meridian reads the monitors' settings when it starts, when its window gets the keyboard, and after
+every job. A display counts as calibrated only while it is in the color mode it was calibrated in,
+with the settings of that calibration, of a later match by eye, or of a setup.
+
 ### Expert details
 
 Targets as numbers, patch count (Fast 90 / Thorough 400), meter correction type, ΔE, the last

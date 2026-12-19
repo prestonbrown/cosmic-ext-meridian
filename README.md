@@ -40,7 +40,13 @@ Meters can misread some panels, and two panels that measure the same can still l
 
 The result is your own judgment. Meridian records it as matched by eye and shows no accuracy for it.
 
+With **Follow my match by eye** on, later calibrations that match displays keep what you saw. Meridian sets both displays as they were when they looked the same, measures the difference, and aims at that.
+
 A Flatpak cannot cover the displays, so there you open the same page or photo on both yourself.
+
+## Setups
+
+A setup is the brightness, contrast, color mode and color settings of all displays under a name. Save one for day and one for night, or one vivid and one matched, and press **Use** to change every display at once.
 
 ## What changes on the desktop
 

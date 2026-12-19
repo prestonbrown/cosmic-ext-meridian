@@ -78,11 +78,22 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
             None => format!("brightness set by eye, {when}"),
         }
     });
+    // Moved since these were recorded, as far as the monitor can tell.
+    let moved = |brightness: Option<u16>, gains: Option<[u16; 3]>| {
+        is.state.is_some_and(|s| {
+            brightness.is_some_and(|b| b != s.brightness)
+                || (is_user_preset(s.preset) && gains.is_some_and(|g| g != s.gains))
+        })
+    };
     let Some(calibration) = calibration else {
-        return (
-            false,
-            by_eye.map_or("Not calibrated yet".into(), |m| format!("Not calibrated, {m}")),
-        );
+        let text = match (is.setup, eye) {
+            (Some(setup), _) => format!("Not calibrated, set to “{setup}”"),
+            (None, Some(e)) if !moved(Some(e.brightness), e.gains) => {
+                format!("Not calibrated, {}", by_eye.unwrap_or_default())
+            }
+            _ => "Not calibrated yet".into(),
+        };
+        return (false, text);
     };
     let calibrated = format!("Calibrated {}", age(now.saturating_sub(calibration.taken_at)));
     if let Some(state) = is.state {
@@ -99,8 +110,7 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
             Some(e) => (Some(e.brightness), e.gains),
             None => (calibration.brightness, calibration.gains),
         };
-        let gains_moved = is_user_preset(state.preset) && gains.is_some_and(|g| g != state.gains);
-        if gains_moved || brightness.is_some_and(|b| b != state.brightness) {
+        if moved(brightness, gains) {
             return (
                 false,
                 format!("{calibrated}, but the monitor's settings have changed since"),
@@ -121,7 +131,10 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
     }
     match calibration.matched_with.as_slice() {
         [] => (true, calibrated),
-        names => (true, format!("{calibrated}, matched with {}", names.join(" and "))),
+        names => {
+            let how = if calibration.as_seen { " as you saw it" } else { "" };
+            (true, format!("{calibrated}, matched with {}{how}", names.join(" and ")))
+        }
     }
 }
 
@@ -253,6 +266,7 @@ mod tests {
             meter_type: "e".into(),
             patches: 90,
             matched_with: vec![],
+            as_seen: false,
         }
     }
 
@@ -281,6 +295,7 @@ mod tests {
             beside: Some("Other".into()),
             brightness: 40,
             gains: None,
+            pair: None,
         };
         // A match by eye counts from when it was made, until the next calibration.
         let (ok, text) = status(&drifted, Some(&eye(2 * day)), Standing::default(), 3 * day);
@@ -317,6 +332,7 @@ mod tests {
             beside: None,
             brightness: 81,
             gains: Some([97, 91, 100]),
+            pair: None,
         };
         let state = |preset, brightness, gains| PanelState {
             preset,
@@ -345,6 +361,14 @@ mod tests {
             };
             let (ok, text) = status(std::slice::from_ref(record), eye, is, 60);
             assert!(ok == good && text.contains(word), "{state:?}: {text}");
+        }
+        for (state, word) in [(brighter, "by eye"), (same, "yet")] {
+            let is = Standing {
+                state: Some(&state),
+                setup: None,
+            };
+            let (ok, text) = status(&[], Some(&by_eye), is, 60);
+            assert!(!ok && text.contains(word), "{text}");
         }
         // A setup is how the user wants it, in the mode that was calibrated.
         for (state, good) in [(brighter, true), (srgb, false)] {

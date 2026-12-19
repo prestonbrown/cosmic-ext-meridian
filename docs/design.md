@@ -71,13 +71,15 @@ not an option; phase 2 is a patched compositor we carry ourselves.
   the U3415W does not.
 - RGB gain changes move the measured white point as expected: red 100→90 moved x from
   0.307 to 0.289.
-- **Writing a gain while a fixed preset (6500 K) is active switches the monitor to a user
-  preset.** Restoring the preset after writing gains left it in User 2. Rule: select the
-  user preset before adjusting, and restore the preset last.
+- **The U4025QW keeps adjustable gains only in User 2 (0x14 = 0x0C).** A gain write switches
+  to it from 6500 K and from User 1 alike. Meridian records every user preset's gains, then
+  writes one unchanged gain to learn where writes land. Restore writes the original preset
+  after the gains.
 - The U4025QW's factory 6500 K preset measured x 0.3073, y 0.3370 (D65 is 0.3127, 0.3290):
   visibly green. Fixing that is the core job.
-- One `spotread -O` reading takes about 9 seconds, nearly all of it instrument setup. The
-  app keeps one instrument session open.
+- `spotread` takes about 5 seconds to start, so the app keeps one session open. With
+  `ARGYLL_NOT_INTERACTIVE` set it runs over plain pipes, acting on a key at each newline.
+- A Spyder 5 reading in complete darkness takes about 20 seconds and returns zero.
 
 ## The model the user sees
 
@@ -181,11 +183,11 @@ report, measurement history graph per display, and the raw files (`.ti3`, `.icc`
 
 ### Monitor control (DDC)
 
-- Through the `ddc-hi` crate (or libddcutil if `ddc-hi` cannot reach these monitors).
+- Through the `ddc-i2c` crate, on graphics i2c buses only.
 - Before any write, snapshot preset, brightness, contrast and gains, and save the snapshot
   to disk. Undo, cancel and next-launch crash recovery restore it.
-- Order: select a user preset, then write gains and brightness. Restore writes the preset
-  last.
+- Order: find the preset that holds adjustable gains, then write gains and brightness.
+  Restore writes the original preset after the gains.
 - Adjustment loop: proportional steps on the gains toward the target white point, then
   brightness toward the target luminance, stopping within a tolerance or after a step
   limit.

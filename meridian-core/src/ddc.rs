@@ -1,9 +1,9 @@
 //! Monitor control over DDC/CI, and putting every setting back afterward.
 //!
-//! Dell monitors (and others) treat a gain write on a fixed preset such as 6500 K as a
-//! switch to a user preset, and store the written gain in that preset. So adjustment
-//! happens in a user preset chosen up front, its stored gains are recorded first, and
-//! restore writes the original preset after the user preset's gains.
+//! A monitor may keep adjustable gains in only one of its presets. The Dell U4025QW stores
+//! every gain write in User 2 and switches to it, whether 6500 K or even User 1 was active.
+//! So [`Snapshot::capture`] records the gains of every user preset, then asks the monitor
+//! where a gain write lands, and restore writes the original preset after the gains.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -47,8 +47,8 @@ pub enum DdcError {
     Io(String),
     #[error("monitor does not support VCP 0x{0:02X}")]
     Unsupported(u8),
-    #[error("preset 0x{0:02X} is not a user preset")]
-    NotUserPreset(u16),
+    #[error("monitor has no preset with adjustable gains")]
+    NoAdjustablePreset,
 }
 
 pub trait MonitorControl {
@@ -101,27 +101,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Records the monitor's settings and selects a preset whose gains can be written: the
-    /// current one if it is a user preset, otherwise `preferred`, whose stored gains are
-    /// recorded too. The only write is that preset switch; save the snapshot to disk before
+    /// Records the monitor's settings and leaves it in the preset where gain writes land.
+    /// No stored value has changed when this returns; save the snapshot to disk before
     /// writing gains, so a crash can be recovered on the next launch.
-    pub fn capture(ctrl: &mut impl MonitorControl, preferred: u16) -> Result<Self, DdcError> {
-        if !is_user_preset(preferred) {
-            return Err(DdcError::NotUserPreset(preferred));
-        }
+    pub fn capture(ctrl: &mut impl MonitorControl) -> Result<Self, DdcError> {
         let original = PanelState::read(ctrl)?;
-        let preset = if is_user_preset(original.preset) {
-            original.preset
-        } else {
-            preferred
-        };
-        if preset != original.preset {
-            ctrl.set(Vcp::Preset, preset)?;
+        let slot = find_adjustable(ctrl, original.preset);
+        if slot.is_err() {
+            let _ = ctrl.set(Vcp::Preset, original.preset);
         }
-        let gains = ctrl.gains()?;
         Ok(Self {
             original,
-            user_slot: UserSlot { preset, gains },
+            user_slot: slot?,
         })
     }
 
@@ -147,6 +138,37 @@ impl Snapshot {
     }
 }
 
+/// Finds the preset that gain writes land in, and the gains it held.
+fn find_adjustable(ctrl: &mut impl MonitorControl, current: u16) -> Result<UserSlot, DdcError> {
+    let mut slots = Vec::new();
+    for preset in USER_PRESETS {
+        ctrl.set(Vcp::Preset, preset)?;
+        // A monitor ignores a preset it does not have.
+        if ctrl.get(Vcp::Preset)? == preset {
+            let gains = ctrl.gains()?;
+            slots.push(UserSlot { preset, gains });
+        }
+    }
+    let candidate = slots
+        .iter()
+        .find(|s| s.preset == current)
+        .or(slots.first())
+        .copied()
+        .ok_or(DdcError::NoAdjustablePreset)?;
+    ctrl.set(Vcp::Preset, candidate.preset)?;
+    ctrl.set(GAINS[0], candidate.gains[0])?;
+    let landed = ctrl.get(Vcp::Preset)?;
+    let slot = slots
+        .into_iter()
+        .find(|s| s.preset == landed)
+        .ok_or(DdcError::NoAdjustablePreset)?;
+    if slot != candidate {
+        // The write above put the candidate's gain into this slot.
+        ctrl.set_gains(slot.gains)?;
+    }
+    Ok(slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,9 +185,9 @@ mod tests {
         ctrl.set(Vcp::Contrast, 60).unwrap();
     }
 
-    fn adjust_and_restore(panel: &SimPanel, preferred: u16) -> Snapshot {
+    fn adjust_and_restore(panel: &SimPanel) -> Snapshot {
         let mut ctrl = panel.control();
-        let snap = Snapshot::capture(&mut ctrl, preferred).unwrap();
+        let snap = Snapshot::capture(&mut ctrl).unwrap();
         adjust(&mut ctrl);
         snap.restore(&mut ctrl).unwrap();
         snap
@@ -177,7 +199,7 @@ mod tests {
         panel.with(|p| p.user_gains.insert(USER1, [96, 100, 98]));
         panel.with(|p| p.user_gains.insert(USER2, [90, 95, 99]));
         let before = panel.with(|p| p.state());
-        adjust_and_restore(&panel, USER1);
+        adjust_and_restore(&panel);
         assert_eq!(panel.with(|p| p.state()), before);
         assert_eq!(panel.with(|p| p.preset), P6500K);
     }
@@ -190,18 +212,61 @@ mod tests {
             p.user_gains.insert(USER2, [100, 99, 100]);
         });
         let before = panel.with(|p| p.state());
-        let snap = adjust_and_restore(&panel, USER1);
+        let snap = adjust_and_restore(&panel);
         assert_eq!(snap.user_slot.preset, USER2, "should not leave the user's own preset");
         assert_eq!(panel.with(|p| p.state()), before);
     }
 
     #[test]
-    fn fixed_preset_is_refused_as_the_adjustment_preset() {
+    fn user_preset_without_its_own_gains_does_not_cost_the_real_one() {
+        // The U4025QW in User 1: gain writes land in User 2.
         let panel = SimPanel::u4025qw();
+        panel.with(|p| {
+            p.preset = USER1;
+            p.user_gains.insert(USER1, [96, 100, 98]);
+            p.user_gains.insert(USER2, [90, 95, 99]);
+        });
         let before = panel.with(|p| p.state());
-        let err = Snapshot::capture(&mut panel.control(), P6500K).unwrap_err();
-        assert_eq!(err, DdcError::NotUserPreset(P6500K));
-        assert_eq!(panel.with(|p| p.state()), before, "nothing may be written");
+        let snap = Snapshot::capture(&mut panel.control()).unwrap();
+        assert_eq!(
+            snap.user_slot,
+            UserSlot {
+                preset: USER2,
+                gains: [90, 95, 99]
+            }
+        );
+        assert_eq!(
+            panel.with(|p| p.state()).user_gains,
+            before.user_gains,
+            "capture changed stored gains"
+        );
+        adjust(&mut panel.control());
+        snap.restore(&mut panel.control()).unwrap();
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn monitor_whose_user_presets_each_hold_gains_stays_in_the_current_one() {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| {
+            p.gain_slot = None;
+            p.preset = USER2;
+            p.user_gains.insert(USER1, [80, 81, 82]);
+        });
+        let before = panel.with(|p| p.state());
+        let snap = adjust_and_restore(&panel);
+        assert_eq!(snap.user_slot.preset, USER2);
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn monitor_without_user_presets_is_refused_and_left_as_found() {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| p.user_gains.clear());
+        let before = panel.with(|p| p.state());
+        let err = Snapshot::capture(&mut panel.control()).unwrap_err();
+        assert_eq!(err, DdcError::NoAdjustablePreset);
+        assert_eq!(panel.with(|p| p.state()), before);
     }
 
     #[test]
@@ -209,7 +274,7 @@ mod tests {
         let panel = SimPanel::u4025qw();
         panel.with(|p| p.user_gains.insert(USER1, [96, 100, 98]));
         let before = panel.with(|p| p.state());
-        let saved = serde_json::to_string(&Snapshot::capture(&mut panel.control(), USER1).unwrap()).unwrap();
+        let saved = serde_json::to_string(&Snapshot::capture(&mut panel.control()).unwrap()).unwrap();
         adjust(&mut panel.control());
         // The process dies here; the next launch finds the saved snapshot.
         let recovered: Snapshot = serde_json::from_str(&saved).unwrap();
@@ -222,7 +287,7 @@ mod tests {
         let panel = SimPanel::u4025qw();
         let before = panel.with(|p| p.state());
         let mut ctrl = panel.control();
-        let snap = Snapshot::capture(&mut ctrl, USER1).unwrap();
+        let snap = Snapshot::capture(&mut ctrl).unwrap();
         adjust(&mut ctrl);
         panel.with(|p| p.fail_next_write = Some(Vcp::GainGreen));
         assert!(snap.restore(&mut ctrl).is_err());

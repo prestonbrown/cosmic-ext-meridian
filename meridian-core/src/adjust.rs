@@ -279,7 +279,7 @@ mod tests {
     fn adjustable_panel(noise: f64) -> SimPanel {
         let panel = SimPanel::u4025qw();
         panel.with(|p| p.noise = noise);
-        Snapshot::capture(&mut panel.control(), 0x0B).unwrap();
+        Snapshot::capture(&mut panel.control()).unwrap();
         panel
     }
 
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn probes_never_write_above_max_gain() {
         let panel = adjustable_panel(0.0);
-        panel.with(|p| p.user_gains.insert(0x0B, [3, 4, 5]));
+        panel.with(|p| p.user_gains.insert(0x0C, [3, 4, 5]));
         let mut ctrl = Recording(panel.control(), 0);
         let cfg = WhiteConfig {
             max_gain: 5,

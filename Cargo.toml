@@ -1,5 +1,5 @@
 [workspace]
-members = ["meridian-core"]
+members = ["meridian-core", "meridian-hw"]
 resolver = "3"
 
 [workspace.package]

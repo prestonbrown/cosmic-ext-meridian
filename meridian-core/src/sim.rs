@@ -2,8 +2,8 @@
 //!
 //! The panel's white is the sum of its three primaries, each scaled by its channel gain
 //! (with a slightly nonlinear response) and by a brightness factor. Fixed presets have a
-//! hidden look of their own and report 100/100/100. A gain write on a fixed preset switches
-//! to User 2 and stores the gain there, as the Dell U4025QW does.
+//! hidden look of their own and report 100/100/100. Every gain write
+//! switches to User 2 and is stored there, as on the Dell U4025QW.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -13,13 +13,15 @@ use crate::adjust::{Meter, MeterError};
 use crate::color::{Chromaticity, Xyz};
 use crate::ddc::{DdcError, MonitorControl, Vcp, is_user_preset};
 
-const FALLBACK_USER_PRESET: u16 = 0x0C;
+const USER2: u16 = 0x0C;
 
 #[derive(Debug, Clone)]
 pub struct SimMonitor {
     pub preset: u16,
     pub brightness: u16,
     pub contrast: u16,
+    /// The one preset every gain write lands in, or `None` when each user preset keeps its own.
+    pub gain_slot: Option<u16>,
     /// Stored gains of each user preset.
     pub user_gains: BTreeMap<u16, [u16; 3]>,
     /// Hidden channel multipliers of each fixed preset.
@@ -63,11 +65,8 @@ impl SimMonitor {
             preset: 0x05,
             brightness: 75,
             contrast: 75,
-            user_gains: BTreeMap::from([
-                (0x0B, [100, 100, 100]),
-                (0x0C, [100, 100, 100]),
-                (0x0D, [100, 100, 100]),
-            ]),
+            gain_slot: Some(USER2),
+            user_gains: BTreeMap::from([(0x0B, [100, 100, 100]), (USER2, [100, 100, 100])]),
             fixed_looks: BTreeMap::from([
                 (0x01, [0.97, 0.93, 0.95]),
                 (0x05, [1.0, 1.0, 1.0]),
@@ -194,22 +193,23 @@ impl MonitorControl for SimControl {
                 return Ok(());
             }
             Vcp::Preset => {
-                if !is_user_preset(value) && !m.fixed_looks.contains_key(&value) {
-                    return Err(DdcError::Io(format!("preset 0x{value:02X} not offered")));
+                // A preset the monitor does not have is ignored, without an error.
+                if m.user_gains.contains_key(&value) || m.fixed_looks.contains_key(&value) {
+                    m.preset = value;
                 }
-                m.preset = value;
                 return Ok(());
             }
             Vcp::GainRed => 0,
             Vcp::GainGreen => 1,
             Vcp::GainBlue => 2,
         };
-        if !is_user_preset(m.preset) {
-            m.preset = FALLBACK_USER_PRESET;
-            m.user_gains.insert(FALLBACK_USER_PRESET, [100, 100, 100]);
+        if let Some(slot) = m.gain_slot {
+            m.preset = slot;
         }
         let preset = m.preset;
-        m.user_gains.get_mut(&preset).expect("user preset has gains")[channel] = value.min(100);
+        if let Some(gains) = m.user_gains.get_mut(&preset) {
+            gains[channel] = value.min(100);
+        }
         Ok(())
     }
 }

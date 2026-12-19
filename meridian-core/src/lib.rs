@@ -6,6 +6,7 @@ pub mod adjust;
 pub mod argyll;
 pub mod color;
 pub mod ddc;
+pub mod edid;
 pub mod goal;
 pub mod matching;
 pub mod sim;

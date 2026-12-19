@@ -1,0 +1,16 @@
+[package]
+name = "meridian-hw"
+description = "Hardware backends for Meridian: DDC/CI monitors and Argyll colorimeters"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+meridian-core = { path = "../meridian-core" }
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+ddc = "0.2"
+ddc-i2c = { version = "0.2.2", features = ["with-linux"] }
+serde_json = "1.0"

@@ -20,7 +20,7 @@ for f in /usr/bin/meridian /usr/share/applications/$id.desktop /usr/share/metain
     test -e "$f" || { echo "missing $f"; exit 1; }
 done
 # Container images drop most docs from what dpkg unpacks, so this is checked in the package.
-dpkg-deb -c /pkg.deb | grep -q "doc/$pkg/THIRD-PARTY-LICENSES.md.gz\$" || { echo "no license list"; exit 1; }
+dpkg-deb -c /pkg.deb | grep "doc/$pkg/THIRD-PARTY-LICENSES.md.gz\$" > /dev/null || { echo "no license list"; exit 1; }
 missing=$(ldd /usr/bin/meridian | grep "not found" || true)
 test -z "$missing" || { echo "unresolved libraries: $missing"; exit 1; }
 meridian --version

@@ -48,6 +48,10 @@ pub struct SimMonitor {
     pub gone: bool,
     /// Until it settles, the monitor reports the preset a gain write switched it away from.
     pub slow_preset_report: bool,
+    /// Until it settles, the monitor reports the preset that was selected before.
+    pub slow_preset_select: bool,
+    /// Gains that apply in every preset, on a monitor without user presets.
+    pub shared_gains: Option<[u16; 3]>,
     stale_preset: Option<u16>,
 }
 
@@ -58,6 +62,7 @@ pub struct SimState {
     pub brightness: u16,
     pub contrast: u16,
     pub user_gains: BTreeMap<u16, [u16; 3]>,
+    pub shared_gains: Option<[u16; 3]>,
 }
 
 fn primary(c: Chromaticity, y: f64) -> Xyz {
@@ -97,6 +102,8 @@ impl SimMonitor {
             dies_after_writes: None,
             gone: false,
             slow_preset_report: false,
+            slow_preset_select: false,
+            shared_gains: None,
             stale_preset: None,
         }
     }
@@ -107,6 +114,7 @@ impl SimMonitor {
             brightness: self.brightness,
             contrast: self.contrast,
             user_gains: self.user_gains.clone(),
+            shared_gains: self.shared_gains,
         }
     }
 
@@ -198,7 +206,9 @@ impl MonitorControl for SimControl {
             return Err(DdcError::Io("simulated monitor is gone".into()));
         }
         let gain = |i: usize| {
-            if is_user_preset(m.preset) {
+            if let Some(shared) = m.shared_gains {
+                shared[i]
+            } else if is_user_preset(m.preset) {
                 m.user_gains[&m.preset][i]
             } else {
                 100
@@ -240,8 +250,8 @@ impl MonitorControl for SimControl {
             Vcp::Preset => {
                 // A preset the monitor does not have is ignored, without an error.
                 if m.user_gains.contains_key(&value) || m.fixed_looks.contains_key(&value) {
+                    m.stale_preset = (m.slow_preset_select && m.preset != value).then_some(m.preset);
                     m.preset = value;
-                    m.stale_preset = None;
                 }
                 return Ok(());
             }
@@ -249,6 +259,10 @@ impl MonitorControl for SimControl {
             Vcp::GainGreen => 1,
             Vcp::GainBlue => 2,
         };
+        if let Some(shared) = &mut m.shared_gains {
+            shared[channel] = value.min(100);
+            return Ok(());
+        }
         if let Some(slot) = m.gain_slot {
             if m.slow_preset_report && m.preset != slot {
                 m.stale_preset = Some(m.preset);

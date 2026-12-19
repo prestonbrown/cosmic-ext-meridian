@@ -49,9 +49,14 @@ pub trait Rig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayPlan {
+    /// Names the display's files. Unique among connected displays.
     pub key: String,
+    /// What the monitor says it is. Identical monitors can share it.
+    pub identity: String,
     pub name: String,
     pub connector: String,
+    /// Connectors of the other displays with the same identity.
+    pub twins: Vec<String>,
     /// spotread's display type letter.
     pub meter_type: String,
 }
@@ -168,7 +173,7 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
     // What an interrupted run left changed is restored first. Capturing it as it is now would
     // replace the only record of the settings before that run.
     for display in &plan.displays {
-        if let Some(snapshot) = recovery::load(&plan.dirs.recovery, &display.key)
+        if let Some(snapshot) = recovery::load(&plan.dirs.recovery, display)
             .with_context(|| format!("the saved settings of {} cannot be read", display.name))?
         {
             put_back(rig, display, &snapshot, &plan.dirs.recovery)?;
@@ -190,7 +195,7 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
     if matches!(result, Ok(Ending::Kept)) {
         let mut cleared = Ok(());
         for (index, _) in &snapshots {
-            cleared = cleared.and(recovery::clear(&plan.dirs.recovery, &plan.displays[*index].key));
+            cleared = cleared.and(recovery::clear(&plan.dirs.recovery, &plan.displays[*index]));
         }
         cleared.context("the calibration was kept, but Meridian will offer to undo it at the next start")?;
         return result;
@@ -215,7 +220,7 @@ pub fn put_back(rig: &mut dyn Rig, display: &DisplayPlan, snapshot: &Snapshot, d
         .and_then(|c| c.context("the monitor is gone"))
         .and_then(|mut c| Ok(snapshot.restore_confirmed(&mut c)?));
     restored.with_context(|| format!("{} still has changed settings", display.name))?;
-    recovery::clear(dir, &display.key)?;
+    recovery::clear(dir, display)?;
     Ok(())
 }
 
@@ -411,10 +416,10 @@ impl Session<'_> {
             if PanelState::read(control).is_err() {
                 return self.guide(station, meter, target);
             }
-            let (dir, key) = (&self.plan.dirs.recovery, &self.plan.displays[index].key);
+            let (dir, display) = (&self.plan.dirs.recovery, &self.plan.displays[index]);
             let mut latest = None;
             let captured = Snapshot::capture(control, &mut |s| {
-                let saved = recovery::save(dir, key, s).map_err(|e| DdcError::NotSaved(e.to_string()));
+                let saved = recovery::save(dir, display, s).map_err(|e| DdcError::NotSaved(e.to_string()));
                 // Once a first copy is on disk, the monitor may be changing.
                 if saved.is_ok() || latest.is_some() {
                     latest = Some(s.clone());
@@ -439,9 +444,10 @@ impl Session<'_> {
             }
         }
         let slot = snapshots.iter().find(|(i, _)| *i == index).and_then(|(_, s)| s.slot());
-        if let Some(slot) = slot {
-            control.set(Vcp::Preset, slot.preset)?;
-        }
+        let Some(slot) = slot else {
+            return self.guide(station, meter, target);
+        };
+        control.set(Vcp::Preset, slot.preset)?;
         let r = adjust_display(
             control,
             meter,
@@ -673,6 +679,7 @@ fn install(from: &Path, to: &Path, added: &mut Vec<PathBuf>) -> std::io::Result<
     let partial = to.with_extension("partial");
     added.push(partial.clone());
     fs::copy(from, &partial)?;
+    fs::File::open(&partial)?.sync_all()?;
     fs::rename(&partial, to)?;
     added.push(to.to_path_buf());
     Ok(())
@@ -764,7 +771,7 @@ mod tests {
     fn two_displays_end_up_matching_with_profiles_and_history() {
         let rig = FakeRig::two_displays();
         let p = plan(&rig, Goal::Photo, dirs("match"));
-        let keys: Vec<String> = p.displays.iter().map(|d| d.key.clone()).collect();
+        let displays = p.displays.clone();
         let run = play(rig, p, Command::Keep, None);
         assert_eq!(*run.result.as_ref().unwrap(), Ending::Kept);
         let [a, b] = [0, 1].map(|i| run.rig.panel(i).with(|m| m.white()));
@@ -772,12 +779,12 @@ mod tests {
         assert!((a.y - b.y).abs() < 4.0, "{a:?} {b:?}");
         assert!((a.y - 120.0).abs() < 4.0, "{a:?}");
         assert_eq!(installed(&run.dirs), 2);
-        for key in keys {
-            let h = store::history(&run.dirs.data, &key);
+        for d in displays {
+            let h = store::history(&run.dirs.data, &d.key);
             assert_eq!(h.len(), 1);
             assert!(h[0].accuracy.is_good(), "{:?}", h[0].accuracy);
             assert!(h[0].profile.exists());
-            assert_eq!(recovery::load(&run.dirs.recovery, &key).unwrap(), None);
+            assert_eq!(recovery::load(&run.dirs.recovery, &d).unwrap(), None);
         }
     }
 
@@ -866,12 +873,12 @@ mod tests {
 
     #[test]
     fn display_without_control_is_guided_until_continue() {
-        let rig = FakeRig::two_displays();
+        let mut rig = FakeRig::two_displays();
         rig.remove_control(0);
         let mut p = plan(&rig, Goal::Vivid, dirs("guide"));
         p.displays.truncate(1);
         // A press left over from before must not count.
-        let (result, guides) = guided(&p, rig, &[Command::Continue], 3);
+        let (result, guides) = guided(&p, &mut rig, &[Command::Continue], 3, Command::Keep);
         result.unwrap();
         assert!(guides.len() >= 3, "ended after {} readings", guides.len());
         // The simulated panel starts too green and too bright.
@@ -882,8 +889,14 @@ mod tests {
     }
 
     /// Runs a plan with `early` already sent, pressing Continue at the `after`th guide reading
-    /// and then Keep.
-    fn guided(p: &Plan, mut rig: FakeRig, early: &[Command], after: usize) -> (Result<Ending>, Vec<Balance>) {
+    /// and giving `answer` at the review.
+    fn guided(
+        p: &Plan,
+        rig: &mut FakeRig,
+        early: &[Command],
+        after: usize,
+        answer: Command,
+    ) -> (Result<Ending>, Vec<Balance>) {
         let (events, inbox) = channel();
         let (answers, commands) = channel();
         for c in early {
@@ -906,7 +919,7 @@ mod tests {
                             let _ = answers.send(Command::Continue);
                         }
                     }
-                    Event::Review(_) => drop(answers.send(Command::Keep)),
+                    Event::Review(_) => drop(answers.send(answer)),
                     Event::Step { .. } => {}
                 }
             }
@@ -914,19 +927,19 @@ mod tests {
         });
         // Long enough for the press to arrive before the next reading.
         rig.reading_time = Duration::from_millis(5);
-        let result = run(p, &mut rig, &ch);
+        let result = run(p, rig, &ch);
         drop(ch);
         (result, user.join().unwrap())
     }
 
     #[test]
     fn enter_on_the_patch_screen_ends_the_guide() {
-        let rig = FakeRig::two_displays();
+        let mut rig = FakeRig::two_displays();
         rig.remove_control(0);
         rig.confirm_on_screen();
         let mut p = plan(&rig, Goal::Vivid, dirs("enter"));
         p.displays.truncate(1);
-        let (result, guides) = guided(&p, rig, &[], usize::MAX);
+        let (result, guides) = guided(&p, &mut rig, &[], usize::MAX, Command::Keep);
         result.unwrap();
         assert_eq!(guides.len(), 1);
         let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
@@ -936,7 +949,7 @@ mod tests {
     fn interrupted(rig: &FakeRig, p: &Plan, at: usize) {
         let mut c = rig.panel(at).control();
         Snapshot::capture(&mut c, &mut |s| {
-            recovery::save(&p.dirs.recovery, &p.displays[at].key, s).map_err(|e| DdcError::NotSaved(e.to_string()))
+            recovery::save(&p.dirs.recovery, &p.displays[at], s).map_err(|e| DdcError::NotSaved(e.to_string()))
         })
         .unwrap();
         c.set_gains([80, 81, 82]).unwrap();
@@ -966,14 +979,36 @@ mod tests {
             let mut run = play(rig, p, Command::Keep, Some(cancel_at));
             let e = format!("{:#}", run.result.as_ref().unwrap_err());
             assert!(e.contains("still has changed settings"), "{name}: {e}");
-            let left = recovery::load(&dir, &display.key).unwrap();
+            let left = recovery::load(&dir, &display).unwrap();
             let left = left.unwrap_or_else(|| panic!("{name} left no recovery file"));
             run.rig.panel(0).with(|m| m.gone = false);
             rig = std::mem::take(&mut run.rig);
             put_back(&mut rig, &display, &left, &dir).unwrap();
             assert_eq!(rig.panel(0).with(|m| m.state()), before, "{name}");
-            assert_eq!(recovery::load(&dir, &display.key).unwrap(), None);
+            assert_eq!(recovery::load(&dir, &display).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_monitor_adjusted_by_hand_is_guided_again_when_it_goes_around_again() {
+        let mut rig = FakeRig::two_displays();
+        rig.panel(0).with(|m| {
+            m.user_gains.clear();
+            m.shared_gains = Some([100, 100, 100]);
+        });
+        rig.panel(1).with(|m| {
+            for p in &mut m.primaries {
+                *p = Xyz::new(p.x * 0.3, p.y * 0.3, p.z * 0.3);
+            }
+        });
+        rig.confirm_on_screen();
+        let before = [0, 1].map(|i| rig.panel(i).with(|m| m.state()));
+        let p = plan(&rig, Goal::Vivid, dirs("handagain"));
+        let (result, guides) = guided(&p, &mut rig, &[], usize::MAX, Command::Undo);
+        assert_eq!(result.unwrap(), Ending::Undone);
+        assert_eq!(guides.len(), 2);
+        assert_eq!([0, 1].map(|i| rig.panel(i).with(|m| m.state())), before);
+        let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
     }
 
     #[test]
@@ -981,7 +1016,11 @@ mod tests {
         let rig = FakeRig::two_displays();
         let before = rig.panel(0).with(|m| m.state());
         let p = plan(&rig, Goal::Vivid, dirs("nosave"));
-        fs::create_dir_all(p.dirs.recovery.join(format!("{}.partial", p.displays[0].key))).unwrap();
+        fs::create_dir_all(p.dirs.recovery.join(format!(
+            "{}-{}.partial",
+            p.displays[0].identity, p.displays[0].connector
+        )))
+        .unwrap();
         let run = play(rig, p, Command::Keep, None);
         let e = format!("{:#}", run.result.as_ref().unwrap_err());
         assert!(e.contains("could not save"), "{e}");

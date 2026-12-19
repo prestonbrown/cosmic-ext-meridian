@@ -44,6 +44,8 @@ If a wide-gamut monitor looks oversaturated next to a standard one, use the Accu
 
 Meridian saves a monitor's settings before it changes anything. Cancel, Undo, Esc and closing the window all put them back. If the computer stops partway through, Meridian offers to put them back the next time it starts.
 
+On a display Meridian cannot control, you change the settings yourself, and they stay as you leave them. That includes two identical monitors that the graphics driver does not tell apart.
+
 ## Install
 
 ### Debian, Ubuntu, Pop!_OS

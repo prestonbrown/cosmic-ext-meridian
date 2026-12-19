@@ -68,6 +68,8 @@ impl FakeRig {
             .enumerate()
             .map(|(i, (key, name, _))| DisplayPlan {
                 key: key.clone(),
+                identity: key.clone(),
+                twins: Vec::new(),
                 name: name.clone(),
                 connector: format!("SIM-{}", i + 1),
                 meter_type: "e".into(),

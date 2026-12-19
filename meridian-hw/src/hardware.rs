@@ -30,6 +30,8 @@ impl From<&Display> for DisplayPlan {
     fn from(d: &Display) -> Self {
         Self {
             key: d.key.clone(),
+            identity: d.id.key(),
+            twins: d.twins.clone(),
             name: d.name(),
             connector: d.connector.clone(),
             meter_type: DEFAULT_METER_TYPE.into(),
@@ -48,7 +50,7 @@ impl Rig for HardwareRig {
     fn control(&mut self, display: &DisplayPlan) -> Result<Option<Box<dyn MonitorControl>>> {
         let found = displays()
             .into_iter()
-            .find(|d| d.key == display.key && d.connector == display.connector)
+            .find(|d| d.id.key() == display.identity && d.connector == display.connector)
             .with_context(|| format!("{} is not connected", display.name))?;
         Ok(found.control.map(|c| Box::new(c) as Box<dyn MonitorControl>))
     }

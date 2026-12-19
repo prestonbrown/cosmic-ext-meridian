@@ -20,6 +20,8 @@ pub struct Display {
     pub id: DisplayId,
     /// Names this display's files. Unique among the connected displays.
     pub key: String,
+    /// Connectors of the other displays with the same identity.
+    pub twins: Vec<String>,
     /// The output's name in the compositor, such as `DP-2`.
     pub connector: String,
     pub control: Option<I2cMonitor>,
@@ -91,7 +93,9 @@ fn pair(outputs: &[Output], buses: &[(u32, [u8; 128])]) -> Vec<Option<u32>> {
                 .filter(|(_, edid)| o.edid.starts_with(edid))
                 .map(|(bus, _)| *bus)
                 .collect();
-            let alone = outputs.iter().filter(|x| x.edid == o.edid).count() == 1;
+            // A bus shows only the first block, so outputs that differ after it are alike here.
+            let first = |x: &Output| x.edid.get(..128).map(<[u8]>::to_vec);
+            let alone = outputs.iter().filter(|x| first(x) == first(o)).count() == 1;
             match (o.linked.filter(|l| same.contains(l)), same.as_slice()) {
                 (Some(bus), _) => Some(bus),
                 (None, [only]) if alone => Some(*only),
@@ -130,18 +134,26 @@ pub fn displays() -> Vec<Display> {
         .map(|(k, o)| (k.as_str(), o.connector.as_str()))
         .collect();
     let keys = unique_keys(&named);
+    let twins: Vec<Vec<String>> = named
+        .iter()
+        .map(|(key, connector)| {
+            let others = named.iter().filter(|(k, c)| k == key && c != connector);
+            others.map(|(_, c)| (*c).to_string()).collect()
+        })
+        .collect();
     let mut monitors = i2c_monitors();
     let buses: Vec<(u32, [u8; 128])> = monitors.iter().map(|(bus, edid, _)| (*bus, *edid)).collect();
     let paired = pair(&outputs, &buses);
     ids.into_iter()
-        .zip(keys)
+        .zip(keys.into_iter().zip(twins))
         .zip(outputs)
         .zip(paired)
-        .map(|(((id, key), output), bus)| {
+        .map(|(((id, (key, twins)), output), bus)| {
             let at = bus.and_then(|b| monitors.iter().position(|(n, ..)| *n == b));
             Display {
                 id,
                 key,
+                twins,
                 connector: output.connector,
                 control: at.map(|i| monitors.swap_remove(i).2),
             }
@@ -240,6 +252,10 @@ mod tests {
         assert_eq!(pair(&told_apart, &buses), [Some(5), Some(4), Some(8), Some(7), None]);
         let alike = [output("DP-3", 3, None), output("DP-4", 3, None)];
         assert_eq!(pair(&alike, &buses), [None, None]);
+        let mut longer = output("DP-4", 3, None);
+        longer.edid.extend([7; 128]);
+        let same_start = [output("DP-3", 3, None), longer];
+        assert_eq!(pair(&same_start, &buses[..3]), [None, None]);
         // Only one of the twins answers: it could be either.
         assert_eq!(pair(&alike, &buses[..3]), [None, None]);
     }

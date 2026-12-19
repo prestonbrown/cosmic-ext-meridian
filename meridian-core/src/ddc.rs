@@ -111,6 +111,19 @@ pub struct UserSlot {
     pub gains: [u16; 3],
 }
 
+/// Selects a preset and waits for the monitor to report it. `false` means it has no such
+/// preset: a monitor that is only slow has answered by then.
+fn select(ctrl: &mut impl MonitorControl, preset: u16) -> Result<bool, DdcError> {
+    ctrl.set(Vcp::Preset, preset)?;
+    for _ in 0..2 {
+        if ctrl.get(Vcp::Preset)? == preset {
+            return Ok(true);
+        }
+        ctrl.settle();
+    }
+    Ok(ctrl.get(Vcp::Preset)? == preset)
+}
+
 /// Everything needed to put a monitor back as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -160,9 +173,8 @@ impl Snapshot {
         save: &mut dyn FnMut(&Self) -> Result<(), DdcError>,
     ) -> Result<(), DdcError> {
         for preset in USER_PRESETS {
-            ctrl.set(Vcp::Preset, preset)?;
             // A monitor ignores a preset it does not have.
-            if ctrl.get(Vcp::Preset)? == preset {
+            if select(ctrl, preset)? {
                 let gains = ctrl.gains()?;
                 self.user_slots.push(UserSlot { preset, gains });
             }
@@ -180,7 +192,8 @@ impl Snapshot {
         ctrl.set(GAINS[0], candidate.gains[0])?;
         ctrl.settle();
         self.adjustable = Some(ctrl.get(Vcp::Preset)?);
-        let slot = self.slot().ok_or(DdcError::NoAdjustablePreset)?;
+        // A write into a preset nobody recorded cannot be undone, so the run must not go on.
+        let slot = self.slot().ok_or(DdcError::NotRestored)?;
         if slot != candidate {
             // The write above put the candidate's gain into this slot.
             ctrl.set_gains(slot.gains)?;
@@ -216,6 +229,10 @@ impl Snapshot {
             }
         }
         attempt(ctrl.set(Vcp::Preset, self.original.preset));
+        // Without user presets, the only gains are the ones every preset shares.
+        if self.user_slots.is_empty() && ctrl.gains().ok() != Some(self.original.gains) {
+            attempt(ctrl.set_gains(self.original.gains));
+        }
         attempt(ctrl.set(Vcp::Brightness, self.original.brightness));
         attempt(ctrl.set(Vcp::Contrast, self.original.contrast));
         first_error.map_or(Ok(()), Err)
@@ -234,14 +251,26 @@ impl Snapshot {
     }
 
     fn confirm(&self, ctrl: &mut impl MonitorControl) -> Result<(), DdcError> {
-        let mut same = true;
-        for slot in self.touched() {
-            ctrl.set(Vcp::Preset, slot.preset)?;
-            same &= ctrl.gains()? == slot.gains;
+        let slots = self.slots_hold(ctrl);
+        // Whatever the slots said, the monitor must not be left in one of them.
+        let selected = select(ctrl, self.original.preset)?;
+        let same = slots? && selected && PanelState::read(ctrl)? == self.original;
+        // A gain write that landed in an unrecorded preset may have changed it for good.
+        let accounted_for = self.adjustable.is_none() || self.slot().is_some();
+        if same && accounted_for {
+            Ok(())
+        } else {
+            Err(DdcError::NotRestored)
         }
-        ctrl.set(Vcp::Preset, self.original.preset)?;
-        same &= PanelState::read(ctrl)? == self.original;
-        if same { Ok(()) } else { Err(DdcError::NotRestored) }
+    }
+
+    fn slots_hold(&self, ctrl: &mut impl MonitorControl) -> Result<bool, DdcError> {
+        for slot in &self.user_slots {
+            if !select(ctrl, slot.preset)? || ctrl.gains()? != slot.gains {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -360,6 +389,46 @@ mod tests {
         panel.with(|p| p.slow_preset_report = true);
         let before = panel.with(|p| p.state());
         assert_eq!(adjust_and_restore(&panel).adjustable, Some(USER2));
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn a_monitor_slow_to_report_a_selected_preset_keeps_its_gains() {
+        let panel = distinct();
+        let before = panel.with(|p| p.state());
+        panel.with(|p| p.slow_preset_select = true);
+        let snap = adjust_and_restore(&panel);
+        assert_eq!(snap.user_slots.len(), 2, "a preset was taken for missing");
+        snap.confirm(&mut panel.control()).unwrap();
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn a_probe_that_lands_in_an_unrecorded_preset_never_counts_as_restored() {
+        let panel = distinct();
+        let mut snap = capture(&mut panel.control()).unwrap();
+        snap.user_slots.retain(|s| s.preset != USER2);
+        assert_eq!(snap.restore_confirmed(&mut panel.control()), Err(DdcError::NotRestored));
+    }
+
+    #[test]
+    fn gains_shared_by_every_preset_are_put_back() {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| {
+            p.user_gains.clear();
+            p.shared_gains = Some([97, 98, 99]);
+        });
+        let before = panel.with(|p| p.state());
+        let mut saved = None;
+        let e = Snapshot::capture(&mut panel.control(), &mut |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+        assert_eq!(e, Err(DdcError::NoAdjustablePreset));
+        // The user turns the monitor's own controls.
+        adjust(&mut panel.control());
+        assert_ne!(panel.with(|p| p.state()), before);
+        saved.unwrap().restore_confirmed(&mut panel.control()).unwrap();
         assert_eq!(panel.with(|p| p.state()), before);
     }
 

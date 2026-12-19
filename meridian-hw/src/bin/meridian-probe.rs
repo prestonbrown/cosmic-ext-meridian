@@ -163,9 +163,9 @@ fn describe(label: &str, xyz: Xyz, target: Chromaticity) {
 }
 
 /// Restores the monitor, checks that it took, and only then forgets the snapshot.
-fn restore(monitor: &mut I2cMonitor, key: &str, snapshot: &Snapshot, dir: &Path) -> Result<()> {
+fn restore(monitor: &mut I2cMonitor, display: &DisplayPlan, snapshot: &Snapshot, dir: &Path) -> Result<()> {
     snapshot.restore_confirmed(monitor).context("restoring the monitor")?;
-    recovery::clear(dir, key)?;
+    recovery::clear(dir, display)?;
     println!("restored: {:?}", snapshot.original);
     Ok(())
 }
@@ -252,7 +252,7 @@ fn main() -> Result<()> {
                     Some(Err(e)) => println!("  DDC does not answer: {e}"),
                     None => println!("  no DDC control"),
                 }
-                if recovery::load(&dir, &d.key)?.is_some() {
+                if recovery::load(&dir, &DisplayPlan::from(&d))?.is_some() {
                     println!("  left changed by an interrupted run; use restore");
                 }
             }
@@ -277,12 +277,12 @@ fn main() -> Result<()> {
             keep,
         } => {
             let (display, mut monitor) = controllable(&display)?;
-            let key = display.key.clone();
-            if recovery::load(&dir, &key)?.is_some() {
+            let plan = DisplayPlan::from(&display);
+            if recovery::load(&dir, &plan)?.is_some() {
                 bail!("an earlier run left this monitor changed; run restore first");
             }
             let snapshot = Snapshot::capture(&mut monitor, &mut |s| {
-                recovery::save(&dir, &key, s).map_err(|e| DdcError::NotSaved(e.to_string()))
+                recovery::save(&dir, &plan, s).map_err(|e| DdcError::NotSaved(e.to_string()))
             })?;
             println!("saved: {snapshot:?}");
             let result = adjust(
@@ -294,14 +294,14 @@ fn main() -> Result<()> {
                 cancel,
             );
             if keep && result.is_ok() {
-                recovery::clear(&dir, &key)?;
+                recovery::clear(&dir, &plan)?;
                 println!(
                     "kept: brightness {}, gains {:?}",
                     monitor.get(Vcp::Brightness)?,
                     monitor.gains()?
                 );
             } else {
-                let restored = restore(&mut monitor, &key, &snapshot, &dir);
+                let restored = restore(&mut monitor, &plan, &snapshot, &dir);
                 result?;
                 restored?;
             }
@@ -334,9 +334,9 @@ fn main() -> Result<()> {
         }
         Cmd::Restore { display } => {
             let (display, mut monitor) = controllable(&display)?;
-            let key = display.key.clone();
-            match recovery::load(&dir, &key)? {
-                Some(snapshot) => restore(&mut monitor, &key, &snapshot, &dir)?,
+            let plan = DisplayPlan::from(&display);
+            match recovery::load(&dir, &plan)? {
+                Some(snapshot) => restore(&mut monitor, &plan, &snapshot, &dir)?,
                 None => println!("nothing to restore"),
             }
         }

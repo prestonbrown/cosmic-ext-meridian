@@ -116,18 +116,21 @@ pub fn find_displays(demo: bool) -> Vec<DisplayPlan> {
 
 /// Displays an earlier run left changed, because it or the computer stopped partway.
 pub fn left_changed(displays: &[DisplayPlan], dirs: &Dirs) -> Vec<DisplayPlan> {
-    let changed = |d: &&DisplayPlan| !matches!(recovery::load(&dirs.recovery, &d.key), Ok(None));
+    let changed = |d: &&DisplayPlan| !matches!(recovery::load(&dirs.recovery, d), Ok(None));
     displays.iter().filter(changed).cloned().collect()
 }
 
-/// Tries every display, so one that fails does not keep another from its settings.
 pub fn recover(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
-    let mut rig = HardwareRig::new(Arc::default());
+    recover_with(&mut HardwareRig::new(Arc::default()), displays, dirs)
+}
+
+/// Tries every display, so one that fails does not keep another from its settings.
+fn recover_with(rig: &mut dyn Rig, displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
     let mut result = Ok(());
     for display in displays {
-        let one = recovery::load(&dirs.recovery, &display.key)
-            .with_context(|| format!("the saved settings of {} cannot be read", display.name))
-            .and_then(|found| found.map_or(Ok(()), |s| put_back(&mut rig, display, &s, &dirs.recovery)));
+        let one = recovery::load(&dirs.recovery, display)
+            .with_context(|| format!("the saved settings of {} cannot be used", display.name))
+            .and_then(|found| found.map_or(Ok(()), |s| put_back(rig, display, &s, &dirs.recovery)));
         result = result.and(one);
     }
     result
@@ -135,8 +138,44 @@ pub fn recover(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
 
 /// Accepts the monitors as they now are.
 pub fn keep_current(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
+    let mut result = Ok(());
     for display in displays {
-        recovery::set_aside(&dirs.recovery, &display.key)?;
+        result = result.and(recovery::set_aside(&dirs.recovery, display));
     }
-    Ok(())
+    Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_core::ddc::{DdcError, MonitorControl, Snapshot, Vcp};
+
+    #[test]
+    fn one_display_that_cannot_be_restored_does_not_hold_up_the_other() {
+        let root = std::env::temp_dir().join(format!("meridian-recover-{}", std::process::id()));
+        let dirs = Dirs {
+            data: root.join("data"),
+            profiles: root.join("icc"),
+            recovery: root.join("restore"),
+        };
+        let mut rig = FakeRig::two_displays();
+        let displays = rig.displays();
+        let before = rig.panel(1).with(|m| m.state());
+        for (i, display) in displays.iter().enumerate() {
+            let mut control = rig.panel(i).control();
+            Snapshot::capture(&mut control, &mut |s| {
+                recovery::save(&dirs.recovery, display, s).map_err(|e| DdcError::NotSaved(e.to_string()))
+            })
+            .unwrap();
+            control.set(Vcp::Brightness, 5).unwrap();
+        }
+        rig.panel(0).with(|m| m.gone = true);
+        assert_eq!(left_changed(&displays, &dirs).len(), 2);
+        assert!(recover_with(&mut rig, &displays, &dirs).is_err());
+        assert_eq!(rig.panel(1).with(|m| m.state()), before);
+        // The list still names both, as it does until displays are looked up again.
+        keep_current(&displays, &dirs).unwrap();
+        assert!(left_changed(&displays, &dirs).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

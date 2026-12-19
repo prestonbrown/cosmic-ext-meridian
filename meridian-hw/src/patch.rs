@@ -319,14 +319,10 @@ impl Painter {
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join(". ");
-        self.text(
-            canvas,
-            (w, h),
-            &caption,
-            top + strip * 0.15,
-            strip * 0.3,
-            (scene.rgb, ink),
-        );
+        // Letters are about half as wide as they are tall, so this keeps it on one line.
+        let widest = w as f32 * 0.95 / (caption.chars().count().max(1) as f32 * 0.6);
+        let size = (strip * 0.3).min(widest);
+        self.text(canvas, (w, h), &caption, top + strip * 0.15, size, (scene.rgb, ink));
         if let Some(done) = scene.progress {
             let (left, wide) = (w * 3 / 8, w / 4);
             let filled = left + (wide as f32 * done.clamp(0.0, 1.0)) as usize;

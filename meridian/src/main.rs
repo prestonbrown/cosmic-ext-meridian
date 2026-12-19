@@ -117,6 +117,8 @@ struct App {
     /// The displays of the running job, by the index its events use.
     working_on: Vec<DisplayPlan>,
     checking: bool,
+    /// The user was asked to turn the controls of a monitor.
+    by_hand: bool,
     notice: Option<String>,
     #[cfg(debug_assertions)]
     script: demo::Script,
@@ -238,6 +240,7 @@ impl App {
     fn start(&mut self, plan: Plan) {
         self.notice = None;
         self.checking = plan.kind == Kind::Check;
+        self.by_hand = false;
         self.working_on = plan.displays.clone();
         self.job = Some(Job::start(plan, self.demo));
         self.page = Page::Running {
@@ -252,7 +255,10 @@ impl App {
         let result = job.result();
         for event in job.events() {
             match event {
-                Event::Step { display, step } if !job.canceled() => self.page = Page::Running { display, step },
+                Event::Step { display, step } if !job.canceled() => {
+                    self.by_hand |= matches!(step, Step::Guide(_));
+                    self.page = Page::Running { display, step };
+                }
                 Event::Step { .. } => {}
                 Event::Review(records) => self.page = Page::Review(records),
             }
@@ -265,6 +271,9 @@ impl App {
         self.job = None;
         self.reload_history();
         match result {
+            Ok(Ending::Canceled) if self.by_hand => {
+                self.notice = Some("Stopped. What you changed on the monitor yourself may still be changed.".into());
+            }
             Ok(Ending::Canceled) => self.notice = Some("Stopped. Your settings are as they were.".into()),
             // A check has nothing to keep or undo, so its result stays up.
             Ok(_) if self.checking => return,
@@ -342,6 +351,7 @@ impl cosmic::Application for App {
             job: None,
             working_on: Vec::new(),
             checking: false,
+            by_hand: false,
             notice,
             #[cfg(debug_assertions)]
             script: demo::Script::from_env(),

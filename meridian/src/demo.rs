@@ -12,7 +12,7 @@ use crate::Message;
 pub fn leave_damaged_recovery(dir: &std::path::Path) {
     if std::env::var_os("MERIDIAN_DEMO_INTERRUPTED").is_some() {
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(dir.join("SIM-WIDE.json"), "{");
+        let _ = std::fs::write(dir.join("SIM-WIDE-SIM-1.json"), "{");
     }
 }
 

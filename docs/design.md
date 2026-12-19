@@ -79,13 +79,17 @@ not an option; phase 2 is a patched compositor we carry ourselves.
   visibly green. Fixing that is the core job.
 - `spotread` takes about 5 seconds to start, so the app keeps one session open. With
   `ARGYLL_NOT_INTERACTIVE` set it runs over plain pipes, acting on a key at each newline.
+- A full Vivid run on the U4025QW with the Spyder 5 hanging near the glass took 9 min 41 s
+  with 90 patches: white 0.0016 u'v' from D65 at 158 cd/m², ΔE2000 0.21 average, 0.50 worst.
+- `dispread -dweb` crashes in the Ubuntu build of Argyll 3.3.0.
+- cosmic-comp offers the layer shell only to apps outside a sandbox.
 - A Spyder 5 reading in complete darkness takes about 20 seconds and returns zero.
 
 ## The model the user sees
 
 ### Goals
 
-The first question in the wizard is "What are you going for?". Each goal maps to a target;
+The first row of the main window is "What are you going for?". Each goal maps to a target;
 Expert details shows and edits the numbers.
 
 | Goal | White point | Brightness | Tone curve | Gamut |
@@ -94,22 +98,24 @@ Expert details shows and edits the numbers.
 | Accurate | D65 | 120 cd/m² | sRGB | sRGB (monitor's sRGB mode where it has one) |
 | Photo editing | D65 | 120 cd/m² | gamma 2.2 | native, profiled |
 | Print matching | D50 | 90–100 cd/m² | gamma 2.2 | native, profiled |
-| Custom | any | any | any | any |
 
-The default numbers are proposals and live in one table in the code.
+The default numbers live in one table in the code. Expert details can change a goal's white
+point and brightness. A changed goal remembers the default it was changed from, so a newer
+default is offered instead of hidden.
 
 ### Matching
 
-A separate switch beside the goal: **Make my displays match**. With it on, Meridian
-measures every connected display first and chooses one shared target:
+A separate switch beside the goal: **Make my displays match**. With it on, displays share
+one target. Meridian calibrates them in turn, and when one cannot reach the brightness of
+the ones before it, those go around again at the lower brightness:
 - White point: the goal's white point.
 - Brightness: the goal's brightness, capped at the dimmest display's maximum at that white
   point.
 - Gamut: in phase 1, matching covers white point and brightness, the differences people see
   first. Tone curve and gamut matching need the compositor (phase 2).
 
-Shown only when it applies: "ⓘ Vivid + matching: limited to the narrowest display's
-colors."
+With Vivid and matching both on, the switch says that the display with more color will stay
+more vivid.
 
 ### Until phase 2, on a wide-gamut display
 
@@ -124,59 +130,45 @@ Standalone libcosmic app. No COSMIC Settings page (upstream code).
 
 ### Main window
 
-```
-Displays  [ U4025QW | U3415W ]                         Spyder 5 ✓
-┌──────────────────────────────────────────────────────────────┐
-│ Goal       [ Accurate                     ▾ ]                │
-│            [✓] Make my displays match                        │
-│                                                              │
-│ Status     ✓ Calibrated 3 days ago · matches U3415W          │
-│            Desktop-wide correction: needs patched compositor ⓘ│
-│                                                              │
-│            [ Calibrate… ]   [ Check ]     Expert details ›   │
-└──────────────────────────────────────────────────────────────┘
-```
+Top to bottom: the goal and the match switch, a row per display with its status and a Check
+button, what applies to the whole desktop (with an ⓘ), the meter's state beside the Calibrate
+button, and Expert details, closed.
 
-- Display tabs use the monitor's model name. Displays are identified by EDID make, model and
-  serial, never by connector name.
-- Meter status in the header: found, not found, needs Spyder data (with an Import button
-  that runs `oeminst`).
-- **Check** runs a 1–2 minute verification of the current profile and reports one plain
-  result ("Still accurate" / "Drifted, recalibrate") with the ΔE table in Expert details.
+- Displays are identified by EDID make, model and serial, never by connector name.
+- Without a meter, or while something else stands in the way, the reason replaces the meter's
+  name and Calibrate is off. A Spyder without its display data gets an Import button that
+  runs `oeminst`.
+- **Check** measures a calibrated display again and compares it with its last calibration.
+- A run that was interrupted by a crash puts a "Put settings back" row at the top.
 
 ### Calibrate wizard
 
 One step per screen, large text, one main button.
 
-1. **What are you going for?** Goal and the match switch.
-2. **Let your displays warm up.** A countdown, 15 minutes from when the display last woke,
-   skippable.
-3. **Place the Spyder here.** A ring drawn on the target display in the patch window.
-   Meridian takes a test reading and moves on when it sees a stable bright patch.
-4. **Adjusting brightness and color.** Automatic over DDC (live white point, brightness and
-   a convergence indicator). Without DDC: guided monitor-menu steps with live bars, one
-   control per screen.
-5. **Measuring.** Progress and time remaining, nothing else.
-6. **Done.** Before/after comparison and the plain result. Buttons: Keep, Undo.
+1. **Let your displays warm up.** 15 minutes counted from when Meridian opened, skippable.
+2. **Hang the meter on the display.** The whole screen changes color, so the meter can hang
+   anywhere but the bottom edge. Meridian moves on when the readings follow the screen.
+3. **Adjusting brightness and color.** Automatic over DDC. Without DDC: live bars and one
+   instruction at a time for the monitor's own controls.
+4. **Measuring.** Progress and time remaining, nothing else.
+5. **Done.** White before and after, in plain words. Buttons: Keep, Undo.
 
-With matching on, steps 3–5 repeat per display, and a first pass measures every display's
-maximum before any adjustment.
+With matching on, steps 2 to 4 repeat per display. The patch covers the display being
+measured, so a caption along its bottom edge repeats the step and the time left.
 
 ### Expert details
 
-Targets as numbers, patch count (Fast ~200 / Thorough ~800), meter correction type, ΔE
-report, measurement history graph per display, and the raw files (`.ti3`, `.icc`).
+Targets as numbers, patch count (Fast 90 / Thorough 400), meter correction type, ΔE, the last
+eight measurements per display, and the folder with the raw files (`.ti3`, `.icc`).
 
 ## Engine
 
 ### Measurement
 
-- **Patch window.** Meridian draws patches itself, in a fullscreen layer-shell surface on
-  the chosen output, and runs `dispread`/`dispcal` with `-dweb:<port>`: Argyll serves the
-  current patch color over HTTP and Meridian polls it, instead of a browser. This avoids
-  XWayland and puts the patch on exactly the right output.
-- **Single readings** (placement check, DDC adjustment loop): one long-lived `spotread`
-  process, driven over stdin, results parsed from stdout. No process per reading.
+- **Patches.** Meridian draws them itself on the chosen output: a layer-shell surface, or a
+  full-screen window where the compositor offers no layer shell, as in a Flatpak.
+- **Readings.** One long-lived `spotread` process per display, driven over pipes. Meridian
+  writes the results to a `.ti3` file for `colprof`.
 - **Argyll output parsing** is one module with recorded transcripts as test fixtures.
 - **Meter correction:** chosen per display from the EDID and backlight type, user-overridable
   in Expert details.
@@ -196,10 +188,10 @@ report, measurement history graph per display, and the raw files (`.ti3`, `.icc`
 
 - Phase 1 profiles contain no calibration curves (no `vcgt`), because nothing loads them.
   Hardware adjustment does the calibration; the profile describes the result.
-- Built with `colprof` from `dispread` measurements. Matrix/shaper for Vivid and Accurate,
+- Built with `colprof`. Matrix/shaper for Vivid and Accurate,
   LUT for Photo and Print.
-- Installed to `~/.local/share/icc/` with a name carrying the display and date. Registered
-  with colord over D-Bus when colord is running.
+- Installed to `~/.local/share/icc/` with a name carrying the display and date. Not
+  registered with colord.
 - In-app ⓘ: which apps use the profile today (color-managed apps), and that the desktop
   itself does not yet.
 
@@ -211,23 +203,23 @@ from these files on launch; nothing lives only in the window.
 
 ### Speed
 
-Fast mode is the default: about 200 patches chosen by Argyll's `targen` for the profile type.
+Fast mode is the default: 90 patches chosen by Argyll's `targen` for the profile type.
 Thorough mode exists in Expert details. One instrument session per run.
 
 ## Packaging
 
-- `.deb`: depends on `argyll`; ships a udev rule for meters and `/dev/i2c-*` for distros
-  without the logged-in-user ACL.
-- Flatpak: bundles Argyll, `--device=all` for USB and i2c. Host permission setup that a
-  Flatpak cannot do is detected and explained; without DDC, the wizard falls back to guided
-  monitor-menu steps.
+- `.deb`: depends on `argyll`; ships a udev rule for `/dev/i2c-*` and loads `i2c-dev`.
+  Argyll's own package has the rule for meters.
+- Flatpak: bundles Argyll, `--device=all` for USB and i2c. The README explains
+  the host permission setup that a Flatpak cannot do. Without DDC, the wizard falls back to
+  guided monitor-menu steps.
 - App ID `io.github.prestonbrown.Meridian`, package `cosmic-ext-meridian`.
 - License: GPL-3.0-or-later. Argyll is AGPL-3.0 and runs as a separate process.
 
 ## Phase 2 (stretch): compositor support
 
 A patched cosmic-comp, carried by us, that applies per-output calibration and gamut
-conversion. Out of scope for phase 1, except for one seam: Meridian writes each display's
+conversion. Out of scope for phase 1, including the seam between the two: Meridian will write each display's
 profile assignment (EDID id → profile path, whether curves should be loaded) to a
 cosmic-config entry. A stock compositor ignores it; a patched one applies it. Meridian
 detects the patched compositor and changes the status line accordingly. The details of
@@ -238,8 +230,8 @@ detection and of gamut conversion (CRTC color matrix vs. shader) get designed th
 - Unit tests: goal → target mapping, the matching target computation, the DDC adjustment
   loop against a simulated monitor (gains → white point), DDC write ordering and restore,
   Argyll transcript parsing.
-- A `--fake-meter` and `--fake-ddc` mode so the whole wizard runs without hardware, for UI
-  work and screenshots.
+- `--demo` runs the whole app on simulated displays and a simulated meter. In debug builds
+  `MERIDIAN_SCRIPT` presses the buttons, for screenshots.
 - Hardware runs on the two Dells with the Spyder 5 before each release.
 
 ## Decided

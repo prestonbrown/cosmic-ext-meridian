@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="day" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd27a"/>
+      <stop offset="0.5" stop-color="#f2765a"/>
+      <stop offset="1" stop-color="#8d4fd0"/>
+    </linearGradient>
+    <clipPath id="disc"><circle cx="64" cy="64" r="40"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#1c2230"/>
+  <g clip-path="url(#disc)">
+    <rect x="24" y="24" width="80" height="80" fill="#39435c"/>
+    <path d="M64 24a40 40 0 0 1 0 80c14-11 22-25 22-40s-8-29-22-40z" fill="url(#day)" opacity="0.55"/>
+    <path d="M64 24c14 11 22 25 22 40s-8 29-22 40z" fill="url(#day)"/>
+  </g>
+  <path d="M64 16v96" stroke="#f5f7fb" stroke-width="5" stroke-linecap="round"/>
+</svg>

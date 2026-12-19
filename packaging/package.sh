@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Builds dist/cosmic-ext-meridian_<version>_amd64.deb from a release build.
+# Run from the repository root.
+set -euo pipefail
+
+id=io.github.prestonbrown.Meridian
+version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+cargo build --locked --release -p meridian
+mkdir -p dist
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+chmod 755 "$stage"
+
+install -Dm755 target/release/meridian "$stage/usr/bin/meridian"
+install -Dm644 packaging/$id.svg "$stage/usr/share/icons/hicolor/scalable/apps/$id.svg"
+install -Dm644 packaging/$id.desktop "$stage/usr/share/applications/$id.desktop"
+install -Dm644 packaging/$id.metainfo.xml "$stage/usr/share/metainfo/$id.metainfo.xml"
+install -Dm644 packaging/60-meridian-i2c.rules "$stage/usr/lib/udev/rules.d/60-meridian-i2c.rules"
+install -Dm644 packaging/meridian-modules.conf "$stage/usr/lib/modules-load.d/meridian.conf"
+install -Dm644 README.md "$stage/usr/share/doc/cosmic-ext-meridian/README.md"
+install -Dm644 LICENSE "$stage/usr/share/doc/cosmic-ext-meridian/copyright"
+install -Dm755 packaging/postinst "$stage/DEBIAN/postinst"
+cat > "$stage/DEBIAN/control" <<CONTROL
+Package: cosmic-ext-meridian
+Version: $version
+Section: graphics
+Priority: optional
+Architecture: amd64
+Depends: libc6 (>= 2.39), libxkbcommon0, libwayland-client0, argyll, xdg-utils
+Maintainer: Preston Brown <pbrown@brown-house.net>
+Homepage: https://github.com/prestonbrown/meridian
+Description: Display calibration for the COSMIC desktop
+ Meridian measures displays with a colorimeter, sets their brightness and white
+ point over DDC/CI, and builds an ICC profile for each. It can match several
+ displays to one another.
+CONTROL
+dpkg-deb --root-owner-group --build "$stage" "dist/cosmic-ext-meridian_${version}_amd64.deb" >/dev/null
+ls -l dist

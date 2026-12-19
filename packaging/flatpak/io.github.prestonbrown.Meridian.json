@@ -1,0 +1,64 @@
+{
+  "id": "io.github.prestonbrown.Meridian",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "25.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "meridian",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--device=all",
+    "--filesystem=xdg-data/icc:create",
+    "--filesystem=xdg-config/cosmic:ro",
+    "--talk-name=com.system76.CosmicSettingsDaemon"
+  ],
+  "cleanup": ["/share/doc"],
+  "modules": [
+    {
+      "name": "argyll",
+      "buildsystem": "simple",
+      "build-commands": [
+        "make -C jam CC='cc -std=gnu89 -w' jam0",
+        "cd jam && ./jam0",
+        "install -d build-tools && find jam -name jam -type f -perm -u+x -exec cp {} build-tools/jam \\;",
+        "for f in Jamtop; do echo 'CCFLAGS += -std=gnu17 -w ;' >> $f; done",
+        "PATH=$PWD/build-tools:$PATH NUMBER_OF_PROCESSORS=$FLATPAK_BUILDER_N_JOBS sh makeall.sh",
+        "for t in spotread targen colprof xicclu oeminst; do install -Dm755 $(find . -name $t -type f -perm -u+x | head -1) /app/bin/$t; done",
+        "install -Dm644 License.txt /app/share/licenses/argyll/License.txt"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://www.argyllcms.com/Argyll_V3.3.0_src.zip",
+          "sha256": "69db1c9ef66f8cacbbbab4ed9910147de6100c3afd17a0a8c12e6525b778e8ce"
+        },
+        {
+          "type": "archive",
+          "url": "https://deb.debian.org/debian/pool/main/j/jam/jam_2.6.1.orig.tar.gz",
+          "sha256": "4b90ddcccc8481c49840cbf94cf2a701db9c5b44c6b1497499b183e05f2adfd3",
+          "dest": "jam"
+        }
+      ]
+    },
+    {
+      "name": "meridian",
+      "buildsystem": "simple",
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": { "CARGO_HOME": "/run/build/meridian/cargo", "CARGO_NET_OFFLINE": "true" }
+      },
+      "build-commands": [
+        "cargo build --locked --release -p meridian",
+        "install -Dm755 target/release/meridian /app/bin/meridian",
+        "install -Dm644 packaging/io.github.prestonbrown.Meridian.svg -t /app/share/icons/hicolor/scalable/apps",
+        "install -Dm644 packaging/io.github.prestonbrown.Meridian.desktop -t /app/share/applications",
+        "install -Dm644 packaging/io.github.prestonbrown.Meridian.metainfo.xml -t /app/share/metainfo"
+      ],
+      "sources": [
+        { "type": "dir", "path": "../..", "skip": ["target", "dist", ".worktrees"] },
+        "cargo-sources.json"
+      ]
+    }
+  ]
+}

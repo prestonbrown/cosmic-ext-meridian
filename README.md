@@ -1,0 +1,80 @@
+<img src="packaging/io.github.prestonbrown.Meridian.svg" alt="" width="96" align="right">
+
+# Meridian
+
+Meridian calibrates displays on the COSMIC desktop. It measures each display with a colorimeter, sets the monitor's brightness and white point, and builds an ICC profile. It can also make several displays match.
+
+![Main window](docs/screenshots/home.png)
+
+## What you need
+
+- A colorimeter that [ArgyllCMS](https://www.argyllcms.com/) supports. Meridian has been tested with a Datacolor Spyder 5.
+- COSMIC on Wayland.
+- Monitors that accept settings over DDC/CI, if you want Meridian to adjust them for you. Many have a DDC/CI switch in their own menu. For a display without it, such as a laptop panel, Meridian shows you what to change.
+
+## Using it
+
+1. Pick what you are going for.
+2. Press **Calibrate**.
+3. Hang the meter on the screen when asked. A run with a Spyder 5 takes about 10 minutes per display.
+4. Look at the result, then keep it or undo it.
+
+| Goal | White | Brightness | Colors |
+|---|---|---|---|
+| Vivid | D65 | 160 cd/m² | Everything the display has |
+| Accurate | D65 | 120 cd/m² | sRGB, on monitors with that mode |
+| Photo editing | D65 | 120 cd/m² | Everything the display has, with a more detailed profile |
+| Print matching | D50 | 100 cd/m² | Everything the display has, with a more detailed profile |
+
+**Expert details** has the numbers behind the goal, the measurements and the history of each display.
+
+**Check** measures a calibrated display again and tells you whether it has drifted.
+
+![Result](docs/screenshots/review.png)
+
+## What changes on the desktop
+
+- **Brightness and white** are set in the monitor, so they apply to everything.
+- **The color profile** applies only in apps that use profiles, such as GIMP, darktable and Krita. Choose the Meridian profile in the app. COSMIC does not apply display profiles to other windows yet.
+- Profiles are saved in `~/.local/share/icc`. Meridian does not register them with colord.
+
+If a wide-gamut monitor looks oversaturated next to a standard one, use the Accurate goal. It switches the monitor to its sRGB mode, if it has one.
+
+## Your monitor's settings
+
+Meridian saves a monitor's settings before it changes anything. Cancel, Undo, Esc and closing the window all put them back. If the computer stops partway through, Meridian offers to put them back the next time it starts.
+
+## Install
+
+### Debian, Ubuntu, Pop!_OS
+
+Needs Ubuntu 24.04 or newer.
+
+```sh
+sudo apt install ./cosmic-ext-meridian_*_amd64.deb
+```
+
+### Flatpak
+
+The manifest is in `packaging/flatpak`. It includes the ArgyllCMS tools.
+
+A Flatpak cannot give itself access to the hardware. On the host, install the `ddcutil` and `argyll` packages, or copy `packaging/60-meridian-i2c.rules` to `/etc/udev/rules.d/`, load the `i2c-dev` module, and install ArgyllCMS's `55-Argyll.rules`.
+
+### From source
+
+```sh
+sudo apt install argyll libwayland-dev libxkbcommon-dev
+cargo build --release
+```
+
+## Older Spyders
+
+The Spyder 4 and 5 need display data from Datacolor's own installer. If it is missing, Meridian shows **Import Spyder data**. Choose the installer file that came with the meter.
+
+## Trying it without a meter
+
+`meridian --demo` uses two simulated displays and a simulated meter. It changes nothing on your system.
+
+## License
+
+GPL-3.0-or-later. The ArgyllCMS tools are separate programs under their own license, the AGPL 3.

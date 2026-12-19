@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.prestonbrown.Meridian</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Meridian</name>
+  <summary>Calibrate and match your displays</summary>
+  <developer id="io.github.prestonbrown"><name>Preston Brown</name></developer>
+  <description>
+    <p>Meridian measures displays with a colorimeter, sets their brightness and white point, and builds a color profile for each.</p>
+    <ul>
+      <li>Goals for vivid color, accurate color, photo editing and print matching</li>
+      <li>Matches the brightness and white of several displays</li>
+      <li>Adjusts the monitor's own settings, and can put them back</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.prestonbrown.Meridian.desktop</launchable>
+  <url type="homepage">https://github.com/prestonbrown/meridian</url>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.1.0" date="2026-12-18"/></releases>
+</component>

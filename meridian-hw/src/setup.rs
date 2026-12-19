@@ -54,11 +54,16 @@ pub fn load(data: &Path) -> io::Result<Vec<Setup>> {
     }
 }
 
-/// Adds a setup, in place of one with the same name.
-pub fn add(data: &Path, setup: Setup) -> io::Result<Vec<Setup>> {
+/// Adds a setup, in place of one with the same name. Displays only the old one knew are kept.
+pub fn add(data: &Path, mut setup: Setup) -> io::Result<Vec<Setup>> {
     let mut all = load(data)?;
     match all.iter_mut().find(|s| s.name == setup.name) {
-        Some(same) => *same = setup,
+        Some(same) => {
+            for (key, state) in std::mem::take(&mut same.displays) {
+                setup.displays.entry(key).or_insert(state);
+            }
+            *same = setup;
+        }
         None => all.push(setup),
     }
     save(data, all)
@@ -230,6 +235,8 @@ mod tests {
             .collect();
         assert_eq!(shown, [("Day", 80), ("Night", 20)]);
         assert_eq!(remove(&dirs.data, "Day").unwrap(), all[1..]);
+        let away = Setup::new("Night", States::from([("B".into(), all[1].displays["A"])]));
+        assert_eq!(add(&dirs.data, away).unwrap()[0].displays.len(), 2);
         fs::write(file(&dirs.data), "[").unwrap();
         assert!(add(&dirs.data, setup("Day", 90)).is_err());
         assert_eq!(fs::read(file(&dirs.data)).unwrap(), b"[");

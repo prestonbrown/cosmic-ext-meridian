@@ -7,9 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use meridian_core::color::{Chromaticity, Xyz};
-use meridian_core::ddc::PanelState;
-use meridian_core::goal::{Goal, Target};
+use meridian_core::ddc::{PanelState, is_user_preset};
+use meridian_core::goal::{Gamut, Goal, Target};
 use serde::{Deserialize, Serialize};
+
+use crate::session::SRGB_PRESET;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -77,6 +79,22 @@ impl Record {
     /// The white point is where it was aimed, as far as an eye can tell.
     pub fn white_on_target(&self) -> bool {
         self.delta_uv <= 0.004
+    }
+
+    /// Whether a monitor set like this is in the color mode that was measured.
+    pub fn in_mode(&self, state: &PanelState) -> bool {
+        match self.preset {
+            Some(preset) => preset == state.preset,
+            // A record without it still tells that the display's full range was measured.
+            None => self.target.gamut == Gamut::Srgb || state.preset != SRGB_PRESET,
+        }
+    }
+
+    /// Whether a monitor set like this is set as it was measured.
+    pub fn stands(&self, state: &PanelState) -> bool {
+        self.in_mode(state)
+            && self.brightness.is_none_or(|b| b == state.brightness)
+            && (!is_user_preset(state.preset) || self.gains.is_none_or(|g| g == state.gains))
     }
 
     pub fn white_point(&self) -> Chromaticity {
@@ -174,6 +192,17 @@ pub fn seen_alike(dir: &Path, displays: &[&str]) -> BTreeMap<String, Pair> {
     // Later ones replace earlier ones.
     let same = all.into_iter().filter(|(_, d, p)| p.beside == beside && *d != beside);
     same.map(|(_, display, pair)| (display.to_string(), pair)).collect()
+}
+
+/// The calibration that tells most about a display set like this: the newest one made with
+/// these settings, or else in this color mode, or else of all.
+pub fn calibration_for<'a>(history: &'a [Record], state: Option<&PanelState>) -> Option<&'a Record> {
+    let newest = |fits: &dyn Fn(&Record) -> bool| {
+        let mut made = history.iter().rev().filter(|r| r.kind == Kind::Calibration);
+        made.find(|r| fits(r))
+    };
+    let of_state = state.and_then(|s| newest(&|r| r.stands(s)).or_else(|| newest(&|r| r.in_mode(s))));
+    of_state.or_else(|| newest(&|_| true))
 }
 
 /// Every readable calibration and check of a display, oldest first.

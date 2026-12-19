@@ -211,8 +211,10 @@ is written only in the preset where the monitor is known to keep it.
 ### Status
 
 Meridian reads the monitors' settings when it starts, when its window gets the keyboard, and after
-every job. A display counts as calibrated only while it is in the color mode it was calibrated in,
-with the settings of that calibration, of a later match by eye, or of a setup.
+every job. A display counts as calibrated while it has the settings of a calibration, or is in
+that color mode with the settings of a later match by eye or of a setup. The newest calibration
+that fits the settings is the one shown and the one a check compares with. A check counts only for
+the settings it was made with.
 
 ### Expert details
 

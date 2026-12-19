@@ -57,6 +57,7 @@ enum Request {
 pub struct PatchScreen {
     requests: Sender<Request>,
     failure: Arc<Mutex<Option<String>>>,
+    enter: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -65,9 +66,14 @@ impl PatchScreen {
     pub fn open(connector: &str, cancel: Arc<AtomicBool>) -> Result<Self> {
         let (requests, inbox) = channel();
         let failure = Arc::new(Mutex::new(None));
+        let enter = Arc::new(AtomicBool::new(false));
+        let keys = Keys {
+            escape: cancel,
+            enter: enter.clone(),
+        };
         let (name, report) = (connector.to_string(), failure.clone());
         let thread = thread::spawn(move || {
-            if let Err(e) = run(&name, inbox, cancel)
+            if let Err(e) = run(&name, inbox, keys)
                 && let Ok(mut f) = report.lock()
             {
                 *f = Some(format!("{e:#}"));
@@ -76,8 +82,14 @@ impl PatchScreen {
         Ok(Self {
             requests,
             failure,
+            enter,
             thread: Some(thread),
         })
+    }
+
+    /// Whether Enter was pressed since this was last asked.
+    pub fn enter_pressed(&self) -> bool {
+        self.enter.swap(false, Ordering::Relaxed)
     }
 
     /// Returns once the compositor has drawn the scene.
@@ -103,6 +115,12 @@ impl Drop for PatchScreen {
     }
 }
 
+/// Flags set by key presses on the patch.
+struct Keys {
+    escape: Arc<AtomicBool>,
+    enter: Arc<AtomicBool>,
+}
+
 /// The surface the patch is drawn on, kept alive while it is shown.
 enum Cover {
     Layer(LayerSurface),
@@ -125,7 +143,7 @@ struct App {
     seats: SeatState,
     shm: Shm,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    cancel: Arc<AtomicBool>,
+    keys: Keys,
     /// Logical size, once the compositor has given one.
     size: Option<(u32, u32)>,
     /// The output's logical size, for a window the compositor gives no size.
@@ -134,7 +152,7 @@ struct App {
     waiting: Option<Sender<()>>,
 }
 
-fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Result<()> {
+fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
     let conn = Connection::connect_to_env().context("no Wayland session")?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
@@ -149,7 +167,7 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
         seats: SeatState::new(&globals, &qh),
         shm: Shm::bind(&globals, &qh)?,
         keyboard: None,
-        cancel,
+        keys,
         size: None,
         fallback_size: None,
         closed: false,
@@ -192,36 +210,37 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
             Cover::Window(window)
         }
     };
-    while app.size.is_none() {
-        queue.blocking_dispatch(&mut app)?;
-    }
 
     let mut painter = Painter::new();
     let mut pool: Option<SlotPool> = None;
+    let mut next: Option<(Scene, Sender<()>)> = None;
     loop {
         match inbox.try_recv() {
-            Ok(Request::Show(scene, done)) => {
-                let (lw, lh) = app.size.unwrap_or_default();
-                // A rotated output's mode is still given unrotated.
-                let turned = (lw > lh) != (pixels.0 > pixels.1);
-                let (w, h) = if turned { (pixels.1, pixels.0) } else { pixels };
-                let bytes = (w * h * 4) as usize;
-                let pool = match &mut pool {
-                    Some(p) => p,
-                    None => pool.insert(SlotPool::new(bytes * 2, &app.shm)?),
-                };
-                let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888)?;
-                painter.paint(canvas, w as usize, h as usize, &scene);
-                let surface = cover.surface();
-                viewport.set_destination(lw as i32, lh as i32);
-                buffer.attach_to(surface)?;
-                surface.damage_buffer(0, 0, w, h);
-                surface.frame(&qh, surface.clone());
-                surface.commit();
-                app.waiting = Some(done);
-            }
+            Ok(Request::Show(scene, done)) => next = Some((scene, done)),
             Err(TryRecvError::Empty) => {}
             Ok(Request::Close) | Err(TryRecvError::Disconnected) => break,
+        }
+        // Nothing can be drawn until the compositor has given a size.
+        if let Some((lw, lh)) = app.size
+            && let Some((scene, done)) = next.take()
+        {
+            // A rotated output's mode is still given unrotated.
+            let turned = (lw > lh) != (pixels.0 > pixels.1);
+            let (w, h) = if turned { (pixels.1, pixels.0) } else { pixels };
+            let bytes = (w * h * 4) as usize;
+            let pool = match &mut pool {
+                Some(p) => p,
+                None => pool.insert(SlotPool::new(bytes * 2, &app.shm)?),
+            };
+            let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888)?;
+            painter.paint(canvas, w as usize, h as usize, &scene);
+            let surface = cover.surface();
+            viewport.set_destination(lw as i32, lh as i32);
+            buffer.attach_to(surface)?;
+            surface.damage_buffer(0, 0, w, h);
+            surface.frame(&qh, surface.clone());
+            surface.commit();
+            app.waiting = Some(done);
         }
         // Waits at most 10 ms for the compositor, so requests are never left long.
         queue.flush()?;
@@ -405,7 +424,7 @@ impl LayerShellHandler for App {
 
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.keys.escape.store(true, Ordering::Relaxed);
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
         self.size = match configure.new_size {
@@ -469,8 +488,10 @@ impl KeyboardHandler for App {
     ) {
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, key: KeyEvent) {
-        if key.keysym == Keysym::Escape {
-            self.cancel.store(true, Ordering::Relaxed);
+        match key.keysym {
+            Keysym::Escape => self.keys.escape.store(true, Ordering::Relaxed),
+            Keysym::Return | Keysym::KP_Enter => self.keys.enter.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}

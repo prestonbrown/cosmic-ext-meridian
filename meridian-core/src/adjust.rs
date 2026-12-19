@@ -389,7 +389,7 @@ mod tests {
     fn adjustable_panel(noise: f64) -> SimPanel {
         let panel = SimPanel::u4025qw();
         panel.with(|p| p.noise = noise);
-        Snapshot::capture(&mut panel.control()).unwrap();
+        Snapshot::capture(&mut panel.control(), &mut |_| Ok(())).unwrap();
         panel
     }
 

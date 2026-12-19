@@ -43,6 +43,13 @@ pub fn clear(dir: &Path, display: &str) -> io::Result<()> {
     fs::remove_file(file(dir, display))
 }
 
+/// Keeps a monitor as it now is, though it was never restored. The snapshot stays on disk
+/// under another name.
+pub fn set_aside(dir: &Path, display: &str) -> io::Result<()> {
+    let path = file(dir, display);
+    fs::rename(&path, path.with_extension("set-aside"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,13 +58,15 @@ mod tests {
     #[test]
     fn snapshot_is_found_until_cleared_and_damage_is_an_error() {
         let dir = std::env::temp_dir().join(format!("meridian-recovery-{}", std::process::id()));
-        let snap = Snapshot::capture(&mut SimPanel::u4025qw().control()).unwrap();
+        let snap = Snapshot::capture(&mut SimPanel::u4025qw().control(), &mut |_| Ok(())).unwrap();
         assert_eq!(load(&dir, "A").unwrap(), None);
         save(&dir, "A", &snap).unwrap();
         assert_eq!(load(&dir, "A").unwrap(), Some(snap));
         assert_eq!(load(&dir, "B").unwrap(), None);
         fs::write(file(&dir, "B"), "{").unwrap();
         assert!(load(&dir, "B").is_err());
+        set_aside(&dir, "B").unwrap();
+        assert_eq!(load(&dir, "B").unwrap(), None);
         clear(&dir, "A").unwrap();
         assert_eq!(load(&dir, "A").unwrap(), None);
         fs::remove_dir_all(&dir).unwrap();

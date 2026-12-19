@@ -22,6 +22,8 @@ struct Faults {
     scenes_left: Cell<Option<usize>>,
     cancel: RefCell<Arc<AtomicBool>>,
     readings_left: Cell<Option<usize>>,
+    unplug_on_cancel: Cell<bool>,
+    confirm: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -87,6 +89,16 @@ impl FakeRig {
         *self.faults.cancel.borrow_mut() = cancel;
     }
 
+    /// The display being measured stops answering at the moment of the cancel.
+    pub fn unplug_on_cancel(&self) {
+        self.faults.unplug_on_cancel.set(true);
+    }
+
+    /// Presses Enter on every patch screen.
+    pub fn confirm_on_screen(&self) {
+        self.faults.confirm.set(true);
+    }
+
     /// Unplugs the meter after this many readings.
     pub fn fail_meter_after(&self, readings: Option<usize>) {
         self.faults.readings_left.set(readings);
@@ -145,11 +157,18 @@ impl Screen for FakeScreen {
     fn show(&mut self, scene: Scene) -> Result<()> {
         self.panel.with(|m| m.patch = scene.rgb);
         match self.faults.scenes_left.get() {
-            Some(0) => self.faults.cancel.borrow().store(true, Ordering::Relaxed),
+            Some(0) => {
+                self.faults.cancel.borrow().store(true, Ordering::Relaxed);
+                self.panel.with(|m| m.gone |= self.faults.unplug_on_cancel.get());
+            }
             Some(n) => self.faults.scenes_left.set(Some(n - 1)),
             None => {}
         }
         self.real.as_ref().map_or(Ok(()), |r| r.show(scene))
+    }
+
+    fn confirmed(&mut self) -> bool {
+        self.real.as_ref().is_some_and(PatchScreen::enter_pressed) || self.faults.confirm.get()
     }
 }
 

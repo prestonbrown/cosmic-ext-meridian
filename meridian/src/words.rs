@@ -2,7 +2,7 @@
 
 use meridian_core::color::{Chromaticity, Xyz};
 use meridian_core::goal::{Goal, Target};
-use meridian_hw::session::{Balance, balance};
+use meridian_hw::session::balance;
 use meridian_hw::store::{Kind, Record};
 
 pub const GOALS: [&str; 4] = ["Vivid", "Accurate", "Photo editing", "Print matching"];
@@ -87,23 +87,6 @@ pub fn swatch(white: Xyz, target: &Target) -> [f32; 3] {
     rgb.map(|c| (c / top).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32)
 }
 
-/// What to turn on the monitor, for the control that is furthest off.
-pub fn advice(b: &Balance) -> String {
-    if b.luminance < 0.95 {
-        return "Raise the brightness".into();
-    }
-    let top = b.rgb.iter().copied().fold(f64::MIN, f64::max);
-    let low = b.rgb.iter().copied().fold(f64::MAX, f64::min);
-    if top - low > 0.03 {
-        let name = ["red", "green", "blue"][b.rgb.iter().position(|c| *c == top).unwrap_or(0)];
-        return format!("Lower {name} a little");
-    }
-    if b.luminance > 1.05 {
-        return "Lower the brightness".into();
-    }
-    "On target".into()
-}
-
 pub fn chromaticity(c: Chromaticity) -> String {
     format!("x {:.4}, y {:.4}", c.x, c.y)
 }
@@ -176,14 +159,5 @@ mod tests {
         assert_eq!(age(60), "1 minute ago");
         assert_eq!(age(7300), "2 hours ago");
         assert_eq!(age(86_400), "1 day ago");
-    }
-
-    #[test]
-    fn advice_names_one_control_at_a_time() {
-        let b = |rgb, luminance| advice(&Balance { rgb, luminance });
-        assert_eq!(b([1.0, 1.12, 0.98], 1.3), "Lower green a little");
-        assert_eq!(b([1.0, 1.01, 1.0], 1.3), "Lower the brightness");
-        assert_eq!(b([1.0, 1.2, 1.0], 0.8), "Raise the brightness");
-        assert_eq!(b([1.0, 1.01, 0.99], 1.01), "On target");
     }
 }

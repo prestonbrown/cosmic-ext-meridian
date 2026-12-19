@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use meridian_hw::fake::FakeRig;
 use meridian_hw::hardware::HardwareRig;
 use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, put_back, run};
@@ -118,12 +118,23 @@ pub fn left_changed(displays: &[DisplayPlan], dirs: &Dirs) -> Vec<DisplayPlan> {
     displays.iter().filter(changed).cloned().collect()
 }
 
+/// Tries every display, so one that fails does not keep another from its settings.
 pub fn recover(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
     let mut rig = HardwareRig::new(Arc::default());
+    let mut result = Ok(());
     for display in displays {
-        if let Some(snapshot) = recovery::load(&dirs.recovery, &display.key)? {
-            put_back(&mut rig, display, &snapshot, &dirs.recovery)?;
-        }
+        let one = recovery::load(&dirs.recovery, &display.key)
+            .with_context(|| format!("the saved settings of {} cannot be read", display.name))
+            .and_then(|found| found.map_or(Ok(()), |s| put_back(&mut rig, display, &s, &dirs.recovery)));
+        result = result.and(one);
+    }
+    result
+}
+
+/// Accepts the monitors as they now are.
+pub fn keep_current(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
+    for display in displays {
+        recovery::set_aside(&dirs.recovery, &display.key)?;
     }
     Ok(())
 }

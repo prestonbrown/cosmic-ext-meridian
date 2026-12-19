@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use meridian_core::adjust::{Meter, WhiteConfig, adjust_display, adjust_luminance};
 use meridian_core::argyll::cgats::Sample;
 use meridian_core::color::{Xyz, delta_e2000};
-use meridian_core::ddc::{MonitorControl, Snapshot, Vcp};
+use meridian_core::ddc::{DdcError, MonitorControl, PanelState, Snapshot, Vcp};
 use meridian_core::goal::{Gamut, Goal, Target};
 use meridian_core::matching::{DisplayCapability, shared_target};
 
@@ -29,6 +29,8 @@ const LIT: f64 = 5.0;
 
 pub trait Screen {
     fn show(&mut self, scene: Scene) -> Result<()>;
+    /// Whether the user confirmed on the screen itself since this was last asked.
+    fn confirmed(&mut self) -> bool;
 }
 
 /// One display, covered by its patch screen while this exists.
@@ -132,6 +134,8 @@ pub enum Command {
 pub enum Ending {
     Kept,
     Undone,
+    /// Stopped early, with every setting put back.
+    Canceled,
 }
 
 pub struct Channels {
@@ -151,15 +155,25 @@ struct Session<'a> {
     plan: &'a Plan,
     rig: &'a mut dyn Rig,
     ch: &'a Channels,
-    /// Whole-screen patches, when that is how the meter was found on a display.
+    /// The display being worked on, an index into the plan.
     current: usize,
     /// Each display's white when it was first measured.
     before: BTreeMap<usize, Xyz>,
 }
 
 /// Runs the plan. Unless it ends with `Kept`, every monitor setting is put back, whether it
-/// ended by choice, by cancel or by an error.
+/// ended by choice, by cancel or by an error. An error about settings that could not be put
+/// back comes before any other, and leaves the saved snapshot for the next start.
 pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
+    // What an interrupted run left changed is restored first. Capturing it as it is now would
+    // replace the only record of the settings before that run.
+    for display in &plan.displays {
+        if let Some(snapshot) = recovery::load(&plan.dirs.recovery, &display.key)
+            .with_context(|| format!("the saved settings of {} cannot be read", display.name))?
+        {
+            put_back(rig, display, &snapshot, &plan.dirs.recovery)?;
+        }
+    }
     let work = plan.dirs.data.join(format!("work-{}", std::process::id()));
     let mut snapshots = Vec::new();
     let mut session = Session {
@@ -174,40 +188,58 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
         .and_then(|done| session.review(done));
     let _ = fs::remove_dir_all(&work);
     if matches!(result, Ok(Ending::Kept)) {
+        let mut cleared = Ok(());
         for (index, _) in &snapshots {
-            recovery::clear(&plan.dirs.recovery, &plan.displays[*index].key)?;
+            cleared = cleared.and(recovery::clear(&plan.dirs.recovery, &plan.displays[*index].key));
         }
+        cleared.context("the calibration was kept, but Meridian will offer to undo it at the next start")?;
         return result;
     }
     let mut failed = None;
-    for (index, snapshot) in &snapshots {
-        let display = &plan.displays[*index];
-        if let Err(e) = put_back(rig, display, snapshot, &plan.dirs.recovery) {
-            failed = Some(e.context(format!("{} still has changed settings", display.name)));
+    for (index, snapshot) in snapshots.iter().rev() {
+        if let Err(e) = put_back(rig, &plan.displays[*index], snapshot, &plan.dirs.recovery) {
+            failed.get_or_insert(e);
         }
     }
     match failed {
         Some(e) => Err(e),
+        None if ch.cancel.load(Ordering::Relaxed) => Ok(Ending::Canceled),
         None => result,
     }
 }
 
 /// Restores a monitor and forgets the snapshot, once the monitor confirms it.
 pub fn put_back(rig: &mut dyn Rig, display: &DisplayPlan, snapshot: &Snapshot, dir: &Path) -> Result<()> {
-    let mut control = rig.control(display)?.context("the monitor is gone")?;
-    snapshot
-        .restore(&mut control)
-        .or_else(|_| snapshot.restore(&mut control))?;
-    let now = meridian_core::ddc::PanelState::read(&mut control)?;
-    if now != snapshot.original {
-        bail!("the monitor did not accept its earlier settings");
-    }
+    let restored = rig
+        .control(display)
+        .and_then(|c| c.context("the monitor is gone"))
+        .and_then(|mut c| Ok(snapshot.restore_confirmed(&mut c)?));
+    restored.with_context(|| format!("{} still has changed settings", display.name))?;
     recovery::clear(dir, &display.key)?;
     Ok(())
 }
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Balance {
+    /// What to turn on the monitor, for the control that is furthest off.
+    pub fn advice(&self) -> String {
+        if self.luminance < 0.95 {
+            return "Raise the brightness".into();
+        }
+        let top = self.rgb.iter().copied().fold(f64::MIN, f64::max);
+        let low = self.rgb.iter().copied().fold(f64::MAX, f64::min);
+        if top - low > 0.03 {
+            let at = self.rgb.iter().position(|c| *c == top).unwrap_or(0);
+            return format!("Lower {} a little", ["red", "green", "blue"][at]);
+        }
+        if self.luminance > 1.05 {
+            return "Lower the brightness".into();
+        }
+        "On target".into()
+    }
 }
 
 /// Linear sRGB of a color, with `white` as equal parts of 1.
@@ -372,15 +404,31 @@ impl Session<'_> {
         );
         station.screen.show(scene)?;
         let Some(control) = station.control.as_mut() else {
-            return self.guide(meter, target);
+            return self.guide(station, meter, target);
         };
         if !snapshots.iter().any(|(i, _)| *i == index) {
-            let Ok(snapshot) = Snapshot::capture(control) else {
-                return self.guide(meter, target);
-            };
-            recovery::save(&self.plan.dirs.recovery, &self.plan.displays[index].key, &snapshot)
-                .context("could not save the monitor's settings")?;
-            snapshots.push((index, snapshot));
+            // A monitor without all of these controls is adjusted by hand.
+            if PanelState::read(control).is_err() {
+                return self.guide(station, meter, target);
+            }
+            let (dir, key) = (&self.plan.dirs.recovery, &self.plan.displays[index].key);
+            let mut latest = None;
+            let captured = Snapshot::capture(control, &mut |s| {
+                let saved = recovery::save(dir, key, s).map_err(|e| DdcError::NotSaved(e.to_string()));
+                // Once a first copy is on disk, the monitor may be changing.
+                if saved.is_ok() || latest.is_some() {
+                    latest = Some(s.clone());
+                }
+                saved
+            });
+            if let Some(snapshot) = latest {
+                snapshots.push((index, snapshot));
+            }
+            match captured {
+                Ok(_) => {}
+                Err(DdcError::NoAdjustablePreset) => return self.guide(station, meter, target),
+                Err(e) => return Err(e.into()),
+            }
         }
         // An sRGB mode limits the gamut inside the monitor, but fixes its own white.
         if target.gamut == Gamut::Srgb {
@@ -390,7 +438,7 @@ impl Session<'_> {
                 return Ok((l.measured, l.max));
             }
         }
-        let slot = snapshots.iter().find(|(i, _)| *i == index).map(|(_, s)| s.user_slot);
+        let slot = snapshots.iter().find(|(i, _)| *i == index).and_then(|(_, s)| s.slot());
         if let Some(slot) = slot {
             control.set(Vcp::Preset, slot.preset)?;
         }
@@ -406,10 +454,26 @@ impl Session<'_> {
     }
 
     /// For displays Meridian cannot control: live readings while the user turns the knobs.
-    fn guide(&mut self, meter: &mut Box<dyn Meter>, target: Target) -> Result<(Xyz, f64)> {
+    fn guide(&mut self, station: &mut Station, meter: &mut Box<dyn Meter>, target: Target) -> Result<(Xyz, f64)> {
+        // Presses left over from the display before this one.
+        while self.ch.commands.try_recv().is_ok() {}
+        station.screen.confirmed();
         loop {
             let xyz = meter.read()?;
-            self.step(Step::Guide(balance(xyz, target)))?;
+            let balance = balance(xyz, target);
+            let [r, g, b] = balance.rgb.map(|c| c * 100.0);
+            // The patch may cover the window, so it says everything the window does.
+            let title = format!(
+                "{} (red {r:.0}%, green {g:.0}%, blue {b:.0}%, brightness {:.0}%)",
+                balance.advice(),
+                balance.luminance * 100.0
+            );
+            self.step(Step::Guide(balance))?;
+            let scene = self.scene([255; 3], &title, "Enter when every value is near 100%. Esc stops");
+            station.screen.show(scene)?;
+            if station.screen.confirmed() {
+                return Ok((xyz, xyz.y));
+            }
             match self.ch.commands.try_recv() {
                 // What it was set to is the only maximum known.
                 Ok(Command::Continue) => return Ok((xyz, xyz.y)),
@@ -463,7 +527,7 @@ impl Session<'_> {
         let display = &self.plan.displays[index];
         let dir = work.join(&display.key);
         fs::create_dir_all(&dir)?;
-        let patches = argyll::patches(&dir, self.plan.patches)?;
+        let patches = argyll::patches(&dir, self.plan.patches, &self.ch.cancel)?;
         let total = patches.len();
         let samples = self.measure(station, meter, &patches, "Measuring", |done, seconds_left| {
             Step::Measure {
@@ -480,7 +544,7 @@ impl Session<'_> {
         };
         let taken_at = now();
         let title = format!("{} (Meridian {taken_at})", display.name);
-        let profile = argyll::profile(&dir, &samples, kind, &title)?;
+        let profile = argyll::profile(&dir, &samples, kind, &title, &self.ch.cancel)?;
         let installed = self
             .plan
             .dirs
@@ -488,10 +552,7 @@ impl Session<'_> {
             .join(format!("meridian-{}-{taken_at}.icc", display.key));
         let (_, accuracy) = self.verify(station, meter, &profile)?;
 
-        let (brightness, gains) = match station.control.as_mut() {
-            Some(c) => (c.get(Vcp::Brightness).ok(), c.gains().ok()),
-            None => (None, None),
-        };
+        let (brightness, gains) = settings(station);
         let others = self.plan.displays.iter().filter(|d| d.key != display.key);
         let record = Record {
             taken_at,
@@ -531,6 +592,7 @@ impl Session<'_> {
             .rfind(|r| r.kind == Kind::Calibration)
             .context("this display has not been calibrated yet")?;
         let (white, accuracy) = self.verify(station, meter, &last.profile)?;
+        let (brightness, gains) = settings(station);
         let record = Record {
             taken_at: now(),
             kind: Kind::Check,
@@ -538,6 +600,9 @@ impl Session<'_> {
             before: None,
             delta_uv: white.chromaticity().delta_uv(last.target.white),
             accuracy,
+            brightness,
+            gains,
+            meter_type: display.meter_type.clone(),
             patches: CHECK_PATCHES.len(),
             ..last
         };
@@ -564,26 +629,60 @@ impl Session<'_> {
             .send(Event::Review(records))
             .context("the window closed")?;
         loop {
-            self.check_cancel()?;
             match self.ch.commands.recv_timeout(Duration::from_millis(100)) {
                 Ok(Command::Keep) => break,
                 Ok(Command::Undo) => return Ok(Ending::Undone),
                 Ok(Command::Continue) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("the window closed"),
             }
+            // After the answer, so that Keep counts even if the window closes right away.
+            self.check_cancel()?;
         }
-        fs::create_dir_all(&self.plan.dirs.profiles)?;
-        for f in &finished {
-            fs::copy(&f.profile, &f.record.profile).context("could not install the profile")?;
-            let raw = data.join(name(f));
-            fs::create_dir_all(&raw)?;
-            fs::copy(
-                f.profile.with_extension("ti3"),
-                raw.join(format!("{:012}.ti3", f.record.taken_at)),
-            )?;
-            store::add(data, &name(f), &f.record)?;
+        let mut added = Vec::new();
+        let kept = self.keep(&finished, &mut added);
+        if kept.is_err() {
+            // The monitors go back too, so nothing may say they are calibrated.
+            for file in added {
+                let _ = fs::remove_file(file);
+            }
         }
-        Ok(Ending::Kept)
+        kept.map(|()| Ending::Kept)
+    }
+
+    /// Installs the profiles and stores the results, listing every new file in `added`.
+    fn keep(&self, finished: &[Finished], added: &mut Vec<PathBuf>) -> Result<()> {
+        let data = &self.plan.dirs.data;
+        for f in finished {
+            let key = &self.plan.displays[f.index].key;
+            let raw = data.join(key).join(format!("{:012}.ti3", f.record.taken_at));
+            install(&f.profile.with_extension("ti3"), &raw, added).context("could not store the measurements")?;
+            install(&f.profile, &f.record.profile, added).context("could not install the profile")?;
+        }
+        for f in finished {
+            added.push(store::add(data, &self.plan.displays[f.index].key, &f.record)?);
+        }
+        Ok(())
+    }
+}
+
+/// Copies a file so that the new name never holds part of it.
+fn install(from: &Path, to: &Path, added: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let partial = to.with_extension("partial");
+    added.push(partial.clone());
+    fs::copy(from, &partial)?;
+    fs::rename(&partial, to)?;
+    added.push(to.to_path_buf());
+    Ok(())
+}
+
+/// The brightness and gains a display is set to, where it can tell.
+fn settings(station: &mut Station) -> (Option<u16>, Option<[u16; 3]>) {
+    match station.control.as_mut() {
+        Some(c) => (c.get(Vcp::Brightness).ok(), c.gains().ok()),
+        None => (None, None),
     }
 }
 
@@ -711,7 +810,10 @@ mod tests {
             let before = [0, 1].map(|i| rig.panel(i).with(|m| m.state()));
             let p = plan(&rig, Goal::Vivid, dirs(name));
             let run = play(rig, p, answer, cancel_at);
-            assert_eq!(run.result.is_ok(), name == "undo", "{name}: {:?}", run.result);
+            let ending = run.result.as_ref().ok();
+            let expected = [("undo", Ending::Undone), ("cancel", Ending::Canceled)];
+            let expected = expected.iter().find(|(n, _)| *n == name).map(|(_, e)| e);
+            assert_eq!(ending, expected, "{name}: {:?}", run.result);
             let after = [0, 1].map(|i| run.rig.panel(i).with(|m| m.state()));
             assert_eq!(after, before, "{name}");
             assert_eq!(installed(&run.dirs), 0, "{name}");
@@ -768,29 +870,147 @@ mod tests {
         rig.remove_control(0);
         let mut p = plan(&rig, Goal::Vivid, dirs("guide"));
         p.displays.truncate(1);
+        // A press left over from before must not count.
+        let (result, guides) = guided(&p, rig, &[Command::Continue], 3);
+        result.unwrap();
+        assert!(guides.len() >= 3, "ended after {} readings", guides.len());
+        // The simulated panel starts too green and too bright.
+        let b = guides[0];
+        assert!(b.rgb[1] > b.rgb[0] && b.rgb[1] > b.rgb[2], "{b:?}");
+        assert!(b.luminance > 1.2, "{b:?}");
+        let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
+    }
+
+    /// Runs a plan with `early` already sent, pressing Continue at the `after`th guide reading
+    /// and then Keep.
+    fn guided(p: &Plan, mut rig: FakeRig, early: &[Command], after: usize) -> (Result<Ending>, Vec<Balance>) {
         let (events, inbox) = channel();
         let (answers, commands) = channel();
-        answers.send(Command::Continue).unwrap();
-        answers.send(Command::Keep).unwrap();
+        for c in early {
+            answers.send(*c).unwrap();
+        }
         let ch = Channels {
             events,
             commands,
             cancel: Arc::default(),
         };
-        let mut rig = rig;
-        run(&p, &mut rig, &ch).unwrap();
-        drop(ch);
-        let balance = inbox.iter().find_map(|e| match e {
-            Event::Step {
-                step: Step::Guide(b), ..
-            } => Some(b),
-            _ => None,
+        let user = std::thread::spawn(move || {
+            let mut guides = Vec::new();
+            for event in inbox {
+                match event {
+                    Event::Step {
+                        step: Step::Guide(b), ..
+                    } => {
+                        guides.push(b);
+                        if guides.len() == after {
+                            let _ = answers.send(Command::Continue);
+                        }
+                    }
+                    Event::Review(_) => drop(answers.send(Command::Keep)),
+                    Event::Step { .. } => {}
+                }
+            }
+            guides
         });
-        // The simulated panel starts too green and too bright.
-        let b = balance.unwrap();
-        assert!(b.rgb[1] > b.rgb[0] && b.rgb[1] > b.rgb[2], "{b:?}");
-        assert!(b.luminance > 1.2, "{b:?}");
+        // Long enough for the press to arrive before the next reading.
+        rig.reading_time = Duration::from_millis(5);
+        let result = run(p, &mut rig, &ch);
+        drop(ch);
+        (result, user.join().unwrap())
+    }
+
+    #[test]
+    fn enter_on_the_patch_screen_ends_the_guide() {
+        let rig = FakeRig::two_displays();
+        rig.remove_control(0);
+        rig.confirm_on_screen();
+        let mut p = plan(&rig, Goal::Vivid, dirs("enter"));
+        p.displays.truncate(1);
+        let (result, guides) = guided(&p, rig, &[], usize::MAX);
+        result.unwrap();
+        assert_eq!(guides.len(), 1);
         let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
+    }
+
+    /// The state a killed run leaves: changed settings and its snapshot.
+    fn interrupted(rig: &FakeRig, p: &Plan, at: usize) {
+        let mut c = rig.panel(at).control();
+        Snapshot::capture(&mut c, &mut |s| {
+            recovery::save(&p.dirs.recovery, &p.displays[at].key, s).map_err(|e| DdcError::NotSaved(e.to_string()))
+        })
+        .unwrap();
+        c.set_gains([80, 81, 82]).unwrap();
+        c.set(Vcp::Brightness, 20).unwrap();
+    }
+
+    #[test]
+    fn a_run_after_an_interrupted_one_still_knows_the_first_settings() {
+        let rig = FakeRig::two_displays();
+        let p = plan(&rig, Goal::Vivid, dirs("again"));
+        let before = [0, 1].map(|i| rig.panel(i).with(|m| m.state()));
+        interrupted(&rig, &p, 0);
+        let run = play(rig, p, Command::Undo, None);
+        assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
+        assert_eq!([0, 1].map(|i| run.rig.panel(i).with(|m| m.state())), before);
+    }
+
+    #[test]
+    fn settings_that_could_not_be_put_back_are_reported_and_recovered_later() {
+        for (name, cancel_at) in [("gone-cancel", 20), ("gone-early", 4)] {
+            let mut rig = FakeRig::two_displays();
+            let before = rig.panel(0).with(|m| m.state());
+            let mut p = plan(&rig, Goal::Vivid, dirs(name));
+            p.displays.truncate(1);
+            rig.unplug_on_cancel();
+            let (display, dir) = (p.displays[0].clone(), p.dirs.recovery.clone());
+            let mut run = play(rig, p, Command::Keep, Some(cancel_at));
+            let e = format!("{:#}", run.result.as_ref().unwrap_err());
+            assert!(e.contains("still has changed settings"), "{name}: {e}");
+            let left = recovery::load(&dir, &display.key).unwrap();
+            let left = left.unwrap_or_else(|| panic!("{name} left no recovery file"));
+            run.rig.panel(0).with(|m| m.gone = false);
+            rig = std::mem::take(&mut run.rig);
+            put_back(&mut rig, &display, &left, &dir).unwrap();
+            assert_eq!(rig.panel(0).with(|m| m.state()), before, "{name}");
+            assert_eq!(recovery::load(&dir, &display.key).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_monitor_is_not_touched_when_its_settings_cannot_be_saved() {
+        let rig = FakeRig::two_displays();
+        let before = rig.panel(0).with(|m| m.state());
+        let p = plan(&rig, Goal::Vivid, dirs("nosave"));
+        fs::create_dir_all(p.dirs.recovery.join(format!("{}.partial", p.displays[0].key))).unwrap();
+        let run = play(rig, p, Command::Keep, None);
+        let e = format!("{:#}", run.result.as_ref().unwrap_err());
+        assert!(e.contains("could not save"), "{e}");
+        assert_eq!(run.rig.panel(0).with(|m| m.state()), before);
+    }
+
+    #[test]
+    fn a_keep_that_fails_partway_leaves_no_trace_of_a_calibration() {
+        let rig = FakeRig::two_displays();
+        let before = [0, 1].map(|i| rig.panel(i).with(|m| m.state()));
+        let p = plan(&rig, Goal::Vivid, dirs("halfkeep"));
+        let keys: Vec<String> = p.displays.iter().map(|d| d.key.clone()).collect();
+        // A file where the second display's folder belongs.
+        fs::create_dir_all(&p.dirs.data).unwrap();
+        fs::write(p.dirs.data.join(&keys[1]), "").unwrap();
+        let run = play(rig, p, Command::Keep, None);
+        assert!(run.result.is_err());
+        assert!(store::history(&run.dirs.data, &keys[0]).is_empty());
+        assert_eq!(installed(&run.dirs), 0);
+        assert_eq!([0, 1].map(|i| run.rig.panel(i).with(|m| m.state())), before);
+    }
+
+    #[test]
+    fn advice_names_one_control_at_a_time() {
+        let b = |rgb, luminance| Balance { rgb, luminance }.advice();
+        assert_eq!(b([1.0, 1.12, 0.98], 1.3), "Lower green a little");
+        assert_eq!(b([1.0, 1.01, 1.0], 1.3), "Lower the brightness");
+        assert_eq!(b([1.0, 1.2, 1.0], 0.8), "Raise the brightness");
+        assert_eq!(b([1.0, 1.01, 0.99], 1.01), "On target");
     }
 
     #[test]

@@ -15,7 +15,8 @@ use cosmic::iced::{Alignment, Color, Length, Size, Subscription};
 use cosmic::widget::{self, settings as ui};
 use cosmic::{ApplicationExt as _, Element, theme};
 use meridian_core::goal::{Gamut, Goal};
-use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Event, Plan, Step, left_words};
+use meridian_hw::monitor;
+use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step, left_words};
 use meridian_hw::spotread::{self, MeterInfo};
 use meridian_hw::store::{self, Kind, Record};
 
@@ -66,6 +67,7 @@ enum Message {
     Tick,
     Recover,
     Recovered(Result<(), String>),
+    KeepCurrent,
     ImportData,
     Imported(Option<Result<(), String>>),
     OpenFiles(usize),
@@ -101,6 +103,12 @@ struct App {
     meter_plugged: bool,
     meter_error: Option<String>,
     left_changed: Vec<DisplayPlan>,
+    recovering: bool,
+    recovery_failed: bool,
+    /// The outputs in use when displays were last looked up.
+    outputs: Vec<(String, Vec<u8>)>,
+    /// When the meter was last asked for, and whether the answer is still to come.
+    asked_for_meter: Option<(Instant, bool)>,
     started: Instant,
     expert: bool,
     help: bool,
@@ -203,6 +211,26 @@ impl App {
         }
     }
 
+    /// Asks for the meter when one is plugged in, and again every few seconds until it answers.
+    fn follow_meter(&mut self) -> Task<Message> {
+        const RETRY: Duration = Duration::from_secs(5);
+        let plugged = spotread::meter_plugged_in();
+        if plugged != self.meter_plugged {
+            self.meter_plugged = plugged;
+            self.meter = None;
+            self.asked_for_meter = None;
+        }
+        let due = match self.asked_for_meter {
+            None => true,
+            Some((at, waiting)) => !waiting && at.elapsed() > RETRY,
+        };
+        if !plugged || self.meter.is_some() || !due {
+            return Task::none();
+        }
+        self.asked_for_meter = Some((Instant::now(), true));
+        ask_for_meter()
+    }
+
     fn warm_up_left(&self) -> Duration {
         WARM_UP.saturating_sub(self.started.elapsed())
     }
@@ -237,10 +265,10 @@ impl App {
         self.job = None;
         self.reload_history();
         match result {
+            Ok(Ending::Canceled) => self.notice = Some("Stopped. Your settings are as they were.".into()),
             // A check has nothing to keep or undo, so its result stays up.
             Ok(_) if self.checking => return,
             Ok(_) => {}
-            Err(_) if canceled => self.notice = Some("Stopped. Your settings are as they were.".into()),
             Err(e) => self.notice = Some(format!("{e:#}")),
         }
         self.page = Page::Home;
@@ -299,6 +327,10 @@ impl cosmic::Application for App {
             meter_plugged: flags.demo,
             meter_error: None,
             left_changed: Vec::new(),
+            recovering: false,
+            recovery_failed: false,
+            outputs: monitor::connected(),
+            asked_for_meter: None,
             started: Instant::now(),
             expert: false,
             help: false,
@@ -356,13 +388,16 @@ impl cosmic::Application for App {
                     .collect();
                 self.reload_history();
             }
-            Message::Meter(found) => match found {
-                Ok(meter) => {
-                    self.meter = meter;
-                    self.meter_error = None;
+            Message::Meter(found) => {
+                self.asked_for_meter = Some((Instant::now(), false));
+                match found {
+                    Ok(meter) => {
+                        self.meter = meter;
+                        self.meter_error = None;
+                    }
+                    Err(e) => self.meter_error = Some(e),
                 }
-                Err(e) => self.meter_error = Some(e),
-            },
+            }
             Message::Goal(index) => {
                 if let Some(goal) = Goal::ALL.get(index) {
                     self.settings.goal = *goal;
@@ -446,20 +481,19 @@ impl cosmic::Application for App {
                 {
                     return self.update(next);
                 }
-                if self.demo || self.job.is_some() {
+                if self.demo || self.job.is_some() || self.recovering {
                     return Task::none();
                 }
-                let plugged = spotread::meter_plugged_in();
-                if plugged != self.meter_plugged {
-                    self.meter_plugged = plugged;
-                    self.meter = None;
-                    if plugged {
-                        return ask_for_meter();
-                    }
+                let outputs = monitor::connected();
+                if outputs != self.outputs {
+                    self.outputs = outputs;
+                    return self.look_for_displays();
                 }
+                return self.follow_meter();
             }
             Message::Recover => {
-                let (displays, dirs) = (std::mem::take(&mut self.left_changed), self.dirs.clone());
+                self.recovering = true;
+                let (displays, dirs) = (self.left_changed.clone(), self.dirs.clone());
                 return cosmic::task::future(async move {
                     let done = tokio::task::spawn_blocking(move || match dirs {
                         Some(dirs) => job::recover(&displays, &dirs).map_err(|e| format!("{e:#}")),
@@ -468,7 +502,18 @@ impl cosmic::Application for App {
                     Message::Recovered(done.await.unwrap_or_else(|e| Err(e.to_string())))
                 });
             }
+            Message::KeepCurrent => {
+                if let Some(dirs) = &self.dirs
+                    && let Err(e) = job::keep_current(&self.left_changed, dirs)
+                {
+                    self.notice = Some(format!("{e:#}"));
+                }
+                self.recovery_failed = false;
+                return self.look_for_displays();
+            }
             Message::Recovered(result) => {
+                self.recovering = false;
+                self.recovery_failed = result.is_err();
                 self.notice = Some(match result {
                     Ok(()) => "Your monitor settings are back as they were.".into(),
                     Err(e) => e,
@@ -579,6 +624,9 @@ impl App {
         if let Some(e) = &self.meter_error {
             return Some(e);
         }
+        if self.recovering {
+            return Some("Putting your settings back…");
+        }
         if self.looked && self.displays.is_empty() {
             return Some("No display was found.");
         }
@@ -595,11 +643,19 @@ impl App {
         let mut page: Vec<Element<'_, Message>> = Vec::new();
         if !self.left_changed.is_empty() {
             let names: Vec<&str> = self.left_changed.iter().map(|d| d.name.as_str()).collect();
+            let idle = !self.recovering;
+            let mut buttons: Vec<Element<'_, Message>> = Vec::new();
+            if self.recovery_failed {
+                let keep = widget::button::standard("Keep current settings");
+                buttons.push(keep.on_press_maybe(idle.then_some(Message::KeepCurrent)).into());
+            }
+            let back = widget::button::suggested("Put settings back");
+            buttons.push(back.on_press_maybe(idle.then_some(Message::Recover)).into());
             page.push(
                 ui::section()
                     .add(ui::item(
                         format!("A calibration of {} was interrupted", names.join(" and ")),
-                        widget::button::suggested("Put settings back").on_press(Message::Recover),
+                        widget::row::with_children(buttons).spacing(8),
                     ))
                     .into(),
             );
@@ -912,7 +968,7 @@ impl App {
             }
             Step::Guide(balance) => {
                 title("Adjust the monitor's own controls");
-                parts.push(widget::text::title3(words::advice(balance)).into());
+                parts.push(widget::text::title3(balance.advice()).into());
                 parts.push(guide_bars(balance));
                 parts.push(centered_text(
                     "Use the buttons on the monitor. Center every bar, then continue.",

@@ -42,6 +42,13 @@ pub struct SimMonitor {
     pub readings: usize,
     /// The next write of this feature fails once.
     pub fail_next_write: Option<Vcp>,
+    /// This many more writes succeed; the one after them finds the monitor gone.
+    pub dies_after_writes: Option<usize>,
+    /// The monitor does not answer.
+    pub gone: bool,
+    /// Until it settles, the monitor reports the preset a gain write switched it away from.
+    pub slow_preset_report: bool,
+    stale_preset: Option<u16>,
 }
 
 /// Everything restore must put back, for comparing before and after.
@@ -87,6 +94,10 @@ impl SimMonitor {
             noise_state: 0x2545_F491_4F6C_DD1D,
             readings: 0,
             fail_next_write: None,
+            dies_after_writes: None,
+            gone: false,
+            slow_preset_report: false,
+            stale_preset: None,
         }
     }
 
@@ -183,6 +194,9 @@ pub struct SimControl(Rc<RefCell<SimMonitor>>);
 impl MonitorControl for SimControl {
     fn get(&mut self, vcp: Vcp) -> Result<u16, DdcError> {
         let m = self.0.borrow();
+        if m.gone {
+            return Err(DdcError::Io("simulated monitor is gone".into()));
+        }
         let gain = |i: usize| {
             if is_user_preset(m.preset) {
                 m.user_gains[&m.preset][i]
@@ -193,7 +207,7 @@ impl MonitorControl for SimControl {
         Ok(match vcp {
             Vcp::Brightness => m.brightness,
             Vcp::Contrast => m.contrast,
-            Vcp::Preset => m.preset,
+            Vcp::Preset => m.stale_preset.unwrap_or(m.preset),
             Vcp::GainRed => gain(0),
             Vcp::GainGreen => gain(1),
             Vcp::GainBlue => gain(2),
@@ -202,6 +216,14 @@ impl MonitorControl for SimControl {
 
     fn set(&mut self, vcp: Vcp, value: u16) -> Result<(), DdcError> {
         let mut m = self.0.borrow_mut();
+        match &mut m.dies_after_writes {
+            Some(0) => m.gone = true,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        if m.gone {
+            return Err(DdcError::Io("simulated monitor is gone".into()));
+        }
         if m.fail_next_write == Some(vcp) {
             m.fail_next_write = None;
             return Err(DdcError::Io(format!("simulated failure writing 0x{:02X}", vcp.code())));
@@ -219,6 +241,7 @@ impl MonitorControl for SimControl {
                 // A preset the monitor does not have is ignored, without an error.
                 if m.user_gains.contains_key(&value) || m.fixed_looks.contains_key(&value) {
                     m.preset = value;
+                    m.stale_preset = None;
                 }
                 return Ok(());
             }
@@ -227,6 +250,9 @@ impl MonitorControl for SimControl {
             Vcp::GainBlue => 2,
         };
         if let Some(slot) = m.gain_slot {
+            if m.slow_preset_report && m.preset != slot {
+                m.stale_preset = Some(m.preset);
+            }
             m.preset = slot;
         }
         let preset = m.preset;
@@ -234,6 +260,10 @@ impl MonitorControl for SimControl {
             gains[channel] = value.min(100);
         }
         Ok(())
+    }
+
+    fn settle(&mut self) {
+        self.0.borrow_mut().stale_preset = None;
     }
 }
 

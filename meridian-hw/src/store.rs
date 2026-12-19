@@ -71,7 +71,8 @@ pub fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback)))
 }
 
-pub fn add(dir: &Path, display: &str, record: &Record) -> io::Result<()> {
+/// Returns the record's file.
+pub fn add(dir: &Path, display: &str, record: &Record) -> io::Result<PathBuf> {
     let dir = dir.join(display);
     fs::create_dir_all(&dir)?;
     let kind = match record.kind {
@@ -81,7 +82,8 @@ pub fn add(dir: &Path, display: &str, record: &Record) -> io::Result<()> {
     let path = dir.join(format!("{:012}-{kind}.json", record.taken_at));
     let partial = path.with_extension("partial");
     fs::write(&partial, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(partial, path)
+    fs::rename(partial, &path)?;
+    Ok(path)
 }
 
 /// Every readable record for a display, oldest first.

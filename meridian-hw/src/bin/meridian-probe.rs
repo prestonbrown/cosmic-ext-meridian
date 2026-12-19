@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use meridian_core::adjust::{Meter, WhiteConfig, adjust_display};
 use meridian_core::color::{Chromaticity, D50, D65, Xyz};
-use meridian_core::ddc::{MonitorControl, PanelState, Snapshot, Vcp};
+use meridian_core::ddc::{DdcError, MonitorControl, PanelState, Snapshot, Vcp};
 use meridian_core::goal::Goal;
 use meridian_hw::hardware::HardwareRig;
 use meridian_hw::monitor::{Display, I2cMonitor, displays};
@@ -117,7 +117,7 @@ impl White {
 fn find(name: &str) -> Result<Display> {
     let mut found: Vec<_> = displays()
         .into_iter()
-        .filter(|d| d.name().contains(name) || d.id.key().contains(name) || d.connector == name)
+        .filter(|d| d.name().contains(name) || d.key.contains(name) || d.connector == name)
         .collect();
     match found.len() {
         1 => Ok(found.remove(0)),
@@ -164,13 +164,9 @@ fn describe(label: &str, xyz: Xyz, target: Chromaticity) {
 
 /// Restores the monitor, checks that it took, and only then forgets the snapshot.
 fn restore(monitor: &mut I2cMonitor, key: &str, snapshot: &Snapshot, dir: &Path) -> Result<()> {
-    snapshot.restore(monitor).context("restoring the monitor")?;
-    let now = PanelState::read(monitor)?;
-    if now != snapshot.original {
-        bail!("the monitor reports {now:?} after restoring {:?}", snapshot.original);
-    }
+    snapshot.restore_confirmed(monitor).context("restoring the monitor")?;
     recovery::clear(dir, key)?;
-    println!("restored: {now:?}");
+    println!("restored: {:?}", snapshot.original);
     Ok(())
 }
 
@@ -256,7 +252,7 @@ fn main() -> Result<()> {
                     Some(Err(e)) => println!("  DDC does not answer: {e}"),
                     None => println!("  no DDC control"),
                 }
-                if recovery::load(&dir, &d.id.key())?.is_some() {
+                if recovery::load(&dir, &d.key)?.is_some() {
                     println!("  left changed by an interrupted run; use restore");
                 }
             }
@@ -281,12 +277,13 @@ fn main() -> Result<()> {
             keep,
         } => {
             let (display, mut monitor) = controllable(&display)?;
-            let key = display.id.key();
+            let key = display.key.clone();
             if recovery::load(&dir, &key)?.is_some() {
                 bail!("an earlier run left this monitor changed; run restore first");
             }
-            let snapshot = Snapshot::capture(&mut monitor)?;
-            recovery::save(&dir, &key, &snapshot)?;
+            let snapshot = Snapshot::capture(&mut monitor, &mut |s| {
+                recovery::save(&dir, &key, s).map_err(|e| DdcError::NotSaved(e.to_string()))
+            })?;
             println!("saved: {snapshot:?}");
             let result = adjust(
                 &mut monitor,
@@ -337,7 +334,7 @@ fn main() -> Result<()> {
         }
         Cmd::Restore { display } => {
             let (display, mut monitor) = controllable(&display)?;
-            let key = display.id.key();
+            let key = display.key.clone();
             match recovery::load(&dir, &key)? {
                 Some(snapshot) => restore(&mut monitor, &key, &snapshot, &dir)?,
                 None => println!("nothing to restore"),

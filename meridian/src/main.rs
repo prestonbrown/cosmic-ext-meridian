@@ -517,6 +517,7 @@ impl cosmic::Application for App {
                 });
             }
             Message::KeepCurrent => {
+                self.notice = None;
                 if let Some(dirs) = &self.dirs
                     && let Err(e) = job::keep_current(&self.left_changed, dirs)
                 {

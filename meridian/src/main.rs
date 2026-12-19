@@ -899,7 +899,7 @@ impl App {
             Step::Place => {
                 title("Hang the meter on the display");
                 parts.push(centered_text(format!(
-                    "Anywhere on {name} will do. Tilt the screen back a little so the meter rests flat against it."
+                    "Anywhere on {name} except the bottom edge. Tilt the screen back a little so the meter rests flat against it."
                 )));
                 parts.push(wait());
             }

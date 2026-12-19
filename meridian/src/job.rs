@@ -35,6 +35,10 @@ impl Job {
             let mut rig: Box<dyn Rig> = if demo {
                 let mut fake = FakeRig::two_displays();
                 fake.reading_time = Duration::from_millis(60);
+                #[cfg(debug_assertions)]
+                {
+                    fake.real_output = std::env::var("MERIDIAN_DEMO_OUTPUT").ok();
+                }
                 restore_kept(&fake, &plan.dirs);
                 Box::new(fake)
             } else {

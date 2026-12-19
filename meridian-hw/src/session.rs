@@ -68,7 +68,11 @@ impl Dirs {
         let data = store::xdg_dir("XDG_DATA_HOME", ".local/share")?;
         Some(Self {
             data: data.join("meridian"),
-            profiles: data.join("icc"),
+            // In a Flatpak XDG_DATA_HOME is private to the app, and other apps look here.
+            profiles: match std::env::var_os("FLATPAK_ID") {
+                Some(_) => PathBuf::from(std::env::var_os("HOME")?).join(".local/share/icc"),
+                None => data.join("icc"),
+            },
             recovery: recovery::default_dir()?,
         })
     }
@@ -148,7 +152,6 @@ struct Session<'a> {
     rig: &'a mut dyn Rig,
     ch: &'a Channels,
     /// Whole-screen patches, when that is how the meter was found on a display.
-    fill: bool,
     current: usize,
     /// Each display's white when it was first measured.
     before: BTreeMap<usize, Xyz>,
@@ -163,7 +166,6 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
         plan,
         rig,
         ch,
-        fill: false,
         current: 0,
         before: BTreeMap::new(),
     };
@@ -280,7 +282,6 @@ impl Session<'_> {
     fn scene(&self, rgb: [u8; 3], title: &str, detail: &str) -> Scene {
         Scene {
             rgb,
-            fill: self.fill,
             title: title.into(),
             detail: detail.into(),
             ..Scene::default()
@@ -330,31 +331,26 @@ impl Session<'_> {
     /// Waits until the meter follows what this display shows. Returns its white.
     fn place(&mut self, station: &mut Station, meter: &mut Box<dyn Meter>) -> Result<Xyz> {
         self.step(Step::Place)?;
-        let scene = |fill: bool, level: u8| Scene {
-            rgb: [level; 3],
-            fill,
-            ring: true,
-            title: "Hang the meter on the circle".into(),
-            detail: "Tilt the screen back a little so the meter rests flat against it. Esc stops.".into(),
-            progress: None,
+        let scene = |level: u8| {
+            self.scene(
+                [level; 3],
+                "Hang the meter flat against this screen, above this line",
+                "Esc stops",
+            )
         };
         loop {
-            // The full screen first: it finds a meter already hanging anywhere on this display.
-            for fill in [true, false] {
-                self.check_cancel()?;
-                station.screen.show(scene(fill, 255))?;
-                let first = meter.read()?.y;
-                if first < LIT {
-                    continue;
-                }
-                station.screen.show(scene(fill, 128))?;
-                let gray = meter.read()?.y;
-                station.screen.show(scene(fill, 255))?;
-                let again = meter.read()?;
-                if gray < again.y * 0.6 && (first - again.y).abs() < again.y * 0.03 {
-                    self.fill = fill;
-                    return Ok(again);
-                }
+            self.check_cancel()?;
+            station.screen.show(scene(255))?;
+            let first = meter.read()?.y;
+            if first < LIT {
+                continue;
+            }
+            station.screen.show(scene(128))?;
+            let gray = meter.read()?.y;
+            station.screen.show(scene(255))?;
+            let again = meter.read()?;
+            if gray < again.y * 0.6 && (first - again.y).abs() < again.y * 0.03 {
+                return Ok(again);
             }
         }
     }
@@ -372,7 +368,7 @@ impl Session<'_> {
         let scene = self.scene(
             [255; 3],
             "Adjusting brightness and color",
-            "Esc stops and puts your settings back.",
+            "Esc stops and puts your settings back",
         );
         station.screen.show(scene)?;
         let Some(control) = station.control.as_mut() else {
@@ -436,15 +432,15 @@ impl Session<'_> {
         let mut samples = Vec::with_capacity(total);
         for (done, &rgb) in patches.iter().enumerate() {
             let left = (total - done) as f64;
-            // Until there is a pace to go by, assume 3 seconds a patch.
+            // Until there is a pace to go by, assume a Spyder 5's average over a whole run.
             let pace = if done < 3 {
-                3.0
+                4.6
             } else {
                 begun.elapsed().as_secs_f64() / done as f64
             };
             let seconds_left = (left * pace).round() as u64;
             self.step(step(done, seconds_left))?;
-            let mut scene = self.scene(rgb, title, &format!("{} left. Esc stops.", left_words(seconds_left)));
+            let mut scene = self.scene(rgb, title, &format!("{} left. Esc stops", left_words(seconds_left)));
             scene.progress = Some(done as f32 / total as f32);
             station.screen.show(scene)?;
             let xyz = meter.read()?;

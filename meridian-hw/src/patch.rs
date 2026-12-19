@@ -1,5 +1,6 @@
-//! The full-screen patch the meter reads, on one chosen output. It carries its own
-//! instructions and progress, because it can cover the only display there is.
+//! The full-screen patch the meter reads, on one chosen output. Color reaches the meter
+//! wherever it hangs. A small caption along the bottom edge carries instructions and
+//! progress, because the patch can cover the only display there is.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -18,11 +19,13 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_registry, delegate_seat,
-    delegate_shm, registry_handlers,
+    delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
 };
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface};
@@ -33,17 +36,13 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
-/// Dim enough that its light does not reach the meter.
-const TEXT: Color = Color::rgb(0x70, 0x70, 0x70);
+/// Height of the strip along the bottom edge that the caption stays in, of the whole.
+const CAPTION: f32 = 0.07;
 
 /// What the patch screen shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scene {
     pub rgb: [u8; 3],
-    /// Color the whole screen instead of the center square.
-    pub fill: bool,
-    /// Mark where the meter goes.
-    pub ring: bool,
     pub title: String,
     pub detail: String,
     /// 0 to 1, drawn as a bar.
@@ -104,6 +103,22 @@ impl Drop for PatchScreen {
     }
 }
 
+/// The surface the patch is drawn on, kept alive while it is shown.
+enum Cover {
+    Layer(LayerSurface),
+    /// COSMIC gives sandboxed apps no layer shell, so in a Flatpak this is a full-screen window.
+    Window(Window),
+}
+
+impl Cover {
+    fn surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Layer(l) => l.wl_surface(),
+            Self::Window(w) => w.wl_surface(),
+        }
+    }
+}
+
 struct App {
     registry: RegistryState,
     outputs: OutputState,
@@ -113,6 +128,8 @@ struct App {
     cancel: Arc<AtomicBool>,
     /// Logical size, once the compositor has given one.
     size: Option<(u32, u32)>,
+    /// The output's logical size, for a window the compositor gives no size.
+    fallback_size: Option<(i32, i32)>,
     closed: bool,
     waiting: Option<Sender<()>>,
 }
@@ -122,7 +139,6 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
-    let layers = LayerShell::bind(&globals, &qh).context("the compositor has no layer shell")?;
     let viewporter: WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .context("the compositor has no viewporter")?;
@@ -135,6 +151,7 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
         keyboard: None,
         cancel,
         size: None,
+        fallback_size: None,
         closed: false,
         waiting: None,
     };
@@ -154,11 +171,27 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
     let inhibitor = inhibit.as_ref().map(|m| m.create_inhibitor(&surface, &qh, ()));
-    let layer = layers.create_layer_surface(&qh, surface, Layer::Overlay, Some("meridian-patch"), Some(&output));
-    layer.set_anchor(Anchor::all());
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    layer.commit();
+    let cover = match LayerShell::bind(&globals, &qh) {
+        Ok(layers) => {
+            let name = Some("meridian-patch");
+            let layer = layers.create_layer_surface(&qh, surface, Layer::Overlay, name, Some(&output));
+            layer.set_anchor(Anchor::all());
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            layer.commit();
+            Cover::Layer(layer)
+        }
+        Err(_) => {
+            app.fallback_size = app.outputs.info(&output).and_then(|i| i.logical_size);
+            let shell = XdgShell::bind(&globals, &qh).context("the compositor has no xdg shell")?;
+            let window = shell.create_window(surface, WindowDecorations::None, &qh);
+            window.set_title("Meridian");
+            window.set_app_id("io.github.prestonbrown.Meridian");
+            window.set_fullscreen(Some(&output));
+            window.commit();
+            Cover::Window(window)
+        }
+    };
     while app.size.is_none() {
         queue.blocking_dispatch(&mut app)?;
     }
@@ -179,13 +212,13 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
                 };
                 let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888)?;
                 painter.paint(canvas, w as usize, h as usize, &scene);
-                let surface = layer.wl_surface();
+                let surface = cover.surface();
                 viewport.set_destination(lw as i32, lh as i32);
                 buffer.attach_to(surface)?;
                 surface.damage_buffer(0, 0, w, h);
                 surface.frame(&qh, surface.clone());
+                surface.commit();
                 app.waiting = Some(done);
-                layer.commit();
             }
             Err(TryRecvError::Empty) => {}
             Ok(Request::Close) | Err(TryRecvError::Disconnected) => break,
@@ -209,7 +242,7 @@ fn run(connector: &str, inbox: Receiver<Request>, cancel: Arc<AtomicBool>) -> Re
         i.destroy();
     }
     viewport.destroy();
-    drop(layer);
+    drop(cover);
     conn.roundtrip()?;
     Ok(())
 }
@@ -236,10 +269,14 @@ fn set(canvas: &mut [u8], w: usize, x: usize, y: usize, rgb: [u8; 3]) {
     }
 }
 
-/// The square the meter reads: left, top and side.
-fn square(w: usize, h: usize) -> (usize, usize, usize) {
-    let side = w.min(h) * 6 / 10;
-    ((w - side) / 2, (h - side) / 2, side)
+/// Readable on `ground`, and close enough to it to add little light of its own.
+fn caption_color(ground: [u8; 3]) -> [u8; 3] {
+    let [r, g, b] = ground.map(f32::from);
+    if 0.2126 * r + 0.7152 * g + 0.0722 * b > 90.0 {
+        ground.map(|c| (f32::from(c) * 0.55) as u8)
+    } else {
+        ground.map(|c| c.saturating_add(0x50))
+    }
 }
 
 impl Painter {
@@ -251,41 +288,48 @@ impl Painter {
     }
 
     fn paint(&mut self, canvas: &mut [u8], w: usize, h: usize, scene: &Scene) {
-        let pixel = |rgb: [u8; 3]| [rgb[2], rgb[1], rgb[0], 0xFF];
-        let ground = pixel(if scene.fill { scene.rgb } else { [0, 0, 0] });
-        canvas.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&ground));
-        if scene.fill {
-            return;
-        }
-        let (left, top, side) = square(w, h);
-        let patch = pixel(scene.rgb);
-        for row in canvas.chunks_exact_mut(w * 4).skip(top).take(side) {
-            row[left * 4..(left + side) * 4]
-                .chunks_exact_mut(4)
-                .for_each(|p| p.copy_from_slice(&patch));
-        }
-        if scene.ring {
-            ring(canvas, w, h, side as f32 * 0.3, h as f32 / 270.0);
-        }
-        let unit = h as f32 / 1080.0;
-        let below = (top + side) as f32;
-        self.text(canvas, w, h, &scene.title, below + 36.0 * unit, 34.0 * unit);
-        self.text(canvas, w, h, &scene.detail, below + 86.0 * unit, 20.0 * unit);
+        let [r, g, b] = scene.rgb;
+        canvas
+            .chunks_exact_mut(4)
+            .for_each(|p| p.copy_from_slice(&[b, g, r, 0xFF]));
+        let ink = caption_color(scene.rgb);
+        let strip = h as f32 * CAPTION;
+        let top = h as f32 - strip;
+        let caption = [scene.title.as_str(), scene.detail.as_str()]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(". ");
+        self.text(
+            canvas,
+            (w, h),
+            &caption,
+            top + strip * 0.15,
+            strip * 0.3,
+            (scene.rgb, ink),
+        );
         if let Some(done) = scene.progress {
-            let y0 = (below + 134.0 * unit) as usize;
-            let filled = left + (side as f32 * done.clamp(0.0, 1.0)) as usize;
-            for y in y0..y0 + (6.0 * unit).max(2.0) as usize {
-                for x in left..left + side {
-                    set(canvas, w, x, y, if x < filled { [0x70; 3] } else { [0x20; 3] });
-                }
+            let (left, wide) = (w * 3 / 8, w / 4);
+            let filled = left + (wide as f32 * done.clamp(0.0, 1.0)) as usize;
+            let y0 = (top + strip * 0.7) as usize;
+            let thick = (strip * 0.06).max(2.0) as usize;
+            for x in left..left + wide {
+                // The rest of the bar is a thin line.
+                let thick = if x < filled { thick } else { 1 };
+                (y0..y0 + thick).for_each(|y| set(canvas, w, x, y, ink));
             }
         }
     }
 
-    fn text(&mut self, canvas: &mut [u8], w: usize, h: usize, text: &str, top: f32, size: f32) {
-        if text.is_empty() {
-            return;
-        }
+    fn text(
+        &mut self,
+        canvas: &mut [u8],
+        (w, h): (usize, usize),
+        text: &str,
+        top: f32,
+        size: f32,
+        (ground, ink): ([u8; 3], [u8; 3]),
+    ) {
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * 1.3));
         buffer.set_size(&mut self.fonts, Some(w as f32), None);
         let attrs = Attrs::new().family(Family::SansSerif);
@@ -294,31 +338,19 @@ impl Painter {
             line.set_align(Some(Align::Center));
         }
         buffer.shape_until_scroll(&mut self.fonts, false);
-        buffer.draw(&mut self.fonts, &mut self.glyphs, TEXT, |x, y, gw, gh, color| {
-            let shade = |c: u8| (u16::from(c) * u16::from(color.a()) / 255) as u8;
-            let rgb = [shade(color.r()), shade(color.g()), shade(color.b())];
+        let white = Color::rgb(0xFF, 0xFF, 0xFF);
+        buffer.draw(&mut self.fonts, &mut self.glyphs, white, |x, y, gw, gh, color| {
+            let cover = f32::from(color.a()) / 255.0;
+            let mix = |i: usize| (f32::from(ground[i]) * (1.0 - cover) + f32::from(ink[i]) * cover) as u8;
             for dy in 0..gh as i32 {
                 for dx in 0..gw as i32 {
                     let (px, py) = (x + dx, top as i32 + y + dy);
-                    if px >= 0 && (px as usize) < w && py >= 0 && (py as usize) < h && color.a() > 0 {
-                        set(canvas, w, px as usize, py as usize, rgb);
+                    if px >= 0 && (px as usize) < w && py >= 0 && (py as usize) < h && cover > 0.0 {
+                        set(canvas, w, px as usize, py as usize, [mix(0), mix(1), mix(2)]);
                     }
                 }
             }
         });
-    }
-}
-
-fn ring(canvas: &mut [u8], w: usize, h: usize, radius: f32, thickness: f32) {
-    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    let reach = radius + thickness;
-    for y in (cy - reach).max(0.0) as usize..((cy + reach) as usize + 1).min(h) {
-        for x in (cx - reach).max(0.0) as usize..((cx + reach) as usize + 1).min(w) {
-            let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
-            if (d - radius).abs() <= thickness / 2.0 {
-                set(canvas, w, x, y, [0x60, 0x60, 0x60]);
-            }
-        }
     }
 }
 
@@ -368,6 +400,21 @@ impl LayerShellHandler for App {
         _: u32,
     ) {
         self.size = Some(configure.new_size);
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
+        self.size = match configure.new_size {
+            (Some(w), Some(h)) => Some((w.get(), h.get())),
+            _ => self
+                .fallback_size
+                .map(|(w, h)| (w as u32, h as u32))
+                .or(Some((1920, 1080))),
+        };
     }
 }
 
@@ -461,6 +508,8 @@ delegate_shm!(App);
 delegate_seat!(App);
 delegate_keyboard!(App);
 delegate_layer!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
 delegate_registry!(App);
 delegate_noop!(App: WpViewporter);
 delegate_noop!(App: WpViewport);
@@ -477,25 +526,33 @@ mod tests {
     }
 
     #[test]
-    fn patch_color_fills_the_center_and_text_stays_outside_it() {
+    fn color_fills_all_but_a_readable_caption_strip() {
         let (w, h) = (640, 360);
-        let mut canvas = vec![0u8; w * h * 4];
-        let scene = Scene {
-            rgb: [10, 200, 30],
-            title: "Measuring".into(),
-            detail: "Esc to stop".into(),
-            progress: Some(0.5),
-            ..Scene::default()
-        };
-        Painter::new().paint(&mut canvas, w, h, &scene);
-        let (left, top, side) = square(w, h);
-        for y in top..top + side {
-            for x in left..left + side {
-                assert_eq!(at(&canvas, w, x, y), [10, 200, 30], "({x},{y})");
+        for rgb in [[10, 200, 30], [0, 0, 0], [255, 255, 255], [0, 0, 255]] {
+            let mut canvas = vec![0u8; w * h * 4];
+            let scene = Scene {
+                rgb,
+                title: "Measuring".into(),
+                detail: "Esc stops".into(),
+                progress: Some(0.5),
+            };
+            Painter::new().paint(&mut canvas, w, h, &scene);
+            let strip = (h as f32 * (1.0 - CAPTION)) as usize;
+            for y in 0..strip {
+                for x in 0..w {
+                    assert_eq!(at(&canvas, w, x, y), rgb, "({x},{y})");
+                }
             }
+            let contrast = (strip..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    (0..3)
+                        .map(|c| at(&canvas, w, x, y)[c].abs_diff(rgb[c]))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .max();
+            assert!(contrast >= Some(0x50), "caption on {rgb:?}: {contrast:?}");
         }
-        assert_eq!(at(&canvas, w, left - 1, h / 2), [0, 0, 0]);
-        let lit_below = (top + side..h).any(|y| (0..w).any(|x| at(&canvas, w, x, y) != [0, 0, 0]));
-        assert!(lit_below, "no text or progress drawn");
     }
 }

@@ -137,7 +137,6 @@ fn check_placement(screen: &PatchScreen, meter: &mut impl Meter) -> Result<()> {
     let show = |level: u8| {
         screen.show(Scene {
             rgb: [level; 3],
-            fill: true,
             ..Scene::default()
         })
     };

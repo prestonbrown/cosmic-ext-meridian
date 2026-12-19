@@ -139,7 +139,7 @@ Standalone libcosmic app. No COSMIC Settings page (upstream code).
 
 ### Main window
 
-Top to bottom: a drawing of the displays, arranged as the desktop has them, the goals as picture cards and the match switch, a row per display with its status and a Check
+Top to bottom: a drawing of the displays, arranged as the desktop has them, the goals as cards that show one photo the way each goal treats it, and the match switch, a row per display with its status and a Check
 button, what applies to the whole desktop (with an ⓘ), the meter's state beside the Calibrate
 button, and Expert details, closed.
 

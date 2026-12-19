@@ -200,6 +200,7 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
     let (answers, commands) = channel();
     let names: Vec<String> = plan.displays.iter().map(|d| d.name.clone()).collect();
     let begun = Instant::now();
+    let stop = cancel.clone();
     let printer = std::thread::spawn(move || {
         for event in inbox {
             let at = begun.elapsed().as_secs_f64();
@@ -214,8 +215,12 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
                     println!("{at:6.1} s  {done:3.0}%  {left}. {}: {step:?}", names[display]);
                     if matches!(step, Step::Place { .. }) {
                         println!("Put the meter on {}, then press Enter", names[display]);
-                        let _ = std::io::stdin().read_line(&mut String::new());
-                        let _ = answers.send(Command::Continue);
+                        // A line typed before the question does not answer it.
+                        let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
+                        match std::io::stdin().read_line(&mut String::new()) {
+                            Ok(n) if n > 0 => drop(answers.send(Command::Continue)),
+                            _ => stop.store(true, Ordering::Relaxed),
+                        }
                     }
                 }
                 Event::Review(records) => {
@@ -237,11 +242,14 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
     let channels = Channels {
         events,
         commands,
-        cancel,
+        cancel: cancel.clone(),
     };
     let ending = run(&plan, &mut rig, &channels);
     drop(channels);
-    let _ = printer.join();
+    // Canceled, it may still be waiting for a line.
+    if !cancel.load(Ordering::Relaxed) {
+        let _ = printer.join();
+    }
     println!("{:?} after {} s", ending?, begun.elapsed().as_secs());
     Ok(())
 }

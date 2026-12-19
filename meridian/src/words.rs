@@ -114,25 +114,23 @@ pub fn match_words(a: &Record, b: &Record) -> String {
 }
 
 /// Screen colors for a color aimed for and the one measured, seen against the display's own
-/// white. Colors the window cannot show are both grayed equally, so a difference stays visible.
+/// white. What the window cannot show is darkened and then grayed, both equally, so a
+/// difference stays visible.
 pub fn chip(wanted: Xyz, measured: Xyz, white: Chromaticity) -> [[f32; 3]; 2] {
     let own = Target {
         white,
         luminance: 1.0,
         ..Goal::Accurate.target()
     };
-    let linear = [wanted, measured].map(|c| (c.y.clamp(0.0, 1.0), balance(c, own).rgb.map(|v| v * c.y)));
+    let linear = [wanted, measured].map(|c| (c.y, balance(c, own).rgb.map(|v| v * c.y)));
+    let top = linear.iter().flat_map(|(_, rgb)| *rgb).fold(1.0, f64::max);
     let mut keep = 1f64;
     for (gray, rgb) in linear {
-        for v in rgb {
-            if v < 0.0 {
-                keep = keep.min(gray / (gray - v));
-            } else if v > 1.0 {
-                keep = keep.min((1.0 - gray) / (v - gray));
-            }
+        for v in rgb.into_iter().filter(|v| *v < 0.0) {
+            keep = keep.min(gray / (gray - v));
         }
     }
-    linear.map(|(gray, rgb)| rgb.map(|v| (gray + (v - gray) * keep).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32))
+    linear.map(|(gray, rgb)| rgb.map(|v| ((gray + (v - gray) * keep) / top).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32))
 }
 
 pub fn chromaticity(c: Chromaticity) -> String {
@@ -232,6 +230,13 @@ mod tests {
         assert!(white.iter().all(|c| (c - 1.0).abs() < 0.001), "{white:?}");
         let [r, g, b] = gray;
         assert!((r - g).abs() < 0.001 && (g - b).abs() < 0.001 && (0.4..0.6).contains(&g));
+    }
+
+    #[test]
+    fn a_white_that_drifted_does_not_look_like_the_one_aimed_for() {
+        let [wanted, measured] = chip(D65.at_luminance(1.0), D50.at_luminance(1.0), D50);
+        assert!(wanted[2] - wanted[0] > 0.1, "not bluer: {wanted:?}");
+        assert!((measured[2] - measured[0]).abs() < 0.001, "{measured:?}");
     }
 
     #[test]

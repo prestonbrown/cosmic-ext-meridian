@@ -1,4 +1,4 @@
-//! Debug builds only: `MERIDIAN_SCRIPT="expert calibrate start keep"` presses those buttons
+//! Debug builds only: `MERIDIAN_SCRIPT="expert calibrate start place place keep"` presses those buttons
 //! in order, for looking at each page without a mouse.
 
 use std::collections::VecDeque;

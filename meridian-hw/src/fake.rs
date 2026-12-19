@@ -24,7 +24,10 @@ struct Faults {
     readings_left: Cell<Option<usize>>,
     unplug_on_cancel: Cell<bool>,
     confirm: Cell<bool>,
-    misplaced: Cell<usize>,
+    /// Readings that see this much light instead of the display's.
+    misplaced: Cell<(usize, f64)>,
+    unplugged: Cell<usize>,
+    covering: Cell<usize>,
     covered: Cell<usize>,
 }
 
@@ -77,7 +80,7 @@ impl FakeRig {
                 desk: Some(Desk {
                     at: ([0, 4096][i.min(1)], [0, 288][i.min(1)]),
                     extent: [(4096, 1728), (3440, 1440)][i.min(1)],
-                    size: [(940, 400), (800, 335)][i.min(1)],
+                    size: Some([(940, 400), (800, 335)][i.min(1)]),
                 }),
                 meter_type: "e".into(),
             })
@@ -103,9 +106,14 @@ impl FakeRig {
         self.faults.unplug_on_cancel.set(true);
     }
 
-    /// The meter sees next to nothing for this many readings.
-    pub fn misplace_meter_for(&self, readings: usize) {
-        self.faults.misplaced.set(readings);
+    /// The meter sees a steady `light` from somewhere else for this many readings.
+    pub fn misplace_meter_for(&self, readings: usize, light: f64) {
+        self.faults.misplaced.set((readings, light));
+    }
+
+    /// The meter cannot be started this many times.
+    pub fn unplug_meter_for(&self, starts: usize) {
+        self.faults.unplugged.set(starts);
     }
 
     /// How often a display was covered with patches.
@@ -134,6 +142,7 @@ impl Rig for FakeRig {
     fn open(&mut self, display: &DisplayPlan) -> Result<Station> {
         let panel = self.find(display)?.1.clone();
         self.faults.covered.set(self.faults.covered.get() + 1);
+        self.faults.covering.set(self.faults.covering.get() + 1);
         let cancel = self.faults.cancel.borrow().clone();
         let real = self
             .real_output
@@ -159,6 +168,15 @@ impl Rig for FakeRig {
     }
 
     fn meter(&mut self, display: &DisplayPlan) -> Result<Box<dyn Meter>> {
+        assert_eq!(
+            self.faults.covering.get(),
+            0,
+            "a display was covered while the meter was moved"
+        );
+        if self.faults.unplugged.get() > 0 {
+            self.faults.unplugged.set(self.faults.unplugged.get() - 1);
+            anyhow::bail!("no meter");
+        }
         Ok(Box::new(FakeMeter {
             meter: self.find(display)?.1.meter(),
             faults: self.faults.clone(),
@@ -171,6 +189,12 @@ struct FakeScreen {
     panel: SimPanel,
     faults: Rc<Faults>,
     real: Option<PatchScreen>,
+}
+
+impl Drop for FakeScreen {
+    fn drop(&mut self) {
+        self.faults.covering.set(self.faults.covering.get() - 1);
+    }
 }
 
 impl Screen for FakeScreen {
@@ -206,9 +230,10 @@ impl Meter for FakeMeter {
             Some(n) => self.faults.readings_left.set(Some(n - 1)),
             None => {}
         }
-        if self.faults.misplaced.get() > 0 {
-            self.faults.misplaced.set(self.faults.misplaced.get() - 1);
-            return Ok(Xyz::new(0.4, 0.4, 0.4));
+        let (left, light) = self.faults.misplaced.get();
+        if left > 0 {
+            self.faults.misplaced.set((left - 1, light));
+            return Ok(Xyz::new(light, light, light));
         }
         self.meter.read()
     }

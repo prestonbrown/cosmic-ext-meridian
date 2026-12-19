@@ -594,8 +594,8 @@ pub struct Desk {
     /// Top left corner, and width and height, in the desktop's own units.
     pub at: (i32, i32),
     pub extent: (u32, u32),
-    /// Width and height in millimeters, as the display is turned.
-    pub size: (u32, u32),
+    /// Width and height in millimeters, as the display is turned. Some displays do not tell.
+    pub size: Option<(u32, u32)>,
 }
 
 /// Every output by connector, as the desktop arranges them. Empty when it cannot be asked.
@@ -618,17 +618,16 @@ fn ask_desk() -> Result<Vec<(String, Desk)>> {
     queue.roundtrip(&mut app)?;
     let found = app.outputs.outputs().filter_map(|o| {
         let info = app.outputs.info(&o)?;
-        let (w, h) = info.physical_size;
-        let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
-        let turned = info.logical_size.is_some_and(|(lw, lh)| (lw > lh) != (w > h));
+        let both = |(w, h): (i32, i32)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?));
+        let extent = both(info.logical_size?)?;
+        let size = both(info.physical_size).filter(|(w, h)| *w > 0 && *h > 0);
+        let turned = |(w, h): (u32, u32)| (extent.0 > extent.1) != (w > h);
         let desk = Desk {
             at: info.logical_position.unwrap_or(info.location),
-            extent: info
-                .logical_size
-                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))?,
-            size: if turned { (h, w) } else { (w, h) },
+            extent,
+            size: size.map(|(w, h)| if turned((w, h)) { (h, w) } else { (w, h) }),
         };
-        (w > 0 && h > 0).then_some((info.name?, desk))
+        Some((info.name?, desk))
     });
     Ok(found.collect())
 }

@@ -20,7 +20,7 @@ use cosmic::{ApplicationExt as _, Element, theme};
 use meridian_core::goal::{Gamut, Goal};
 use meridian_hw::monitor;
 use meridian_hw::progress::Progress;
-use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step};
+use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step, Trouble};
 use meridian_hw::spotread::{self, MeterInfo};
 use meridian_hw::store::{self, Kind, Record};
 
@@ -252,7 +252,7 @@ impl App {
         self.job = Some(Job::start(plan, self.demo));
         self.page = Page::Running {
             display: 0,
-            step: Step::Place { missed: false },
+            step: Step::Place { trouble: None },
             progress: None,
         };
     }
@@ -1057,20 +1057,19 @@ impl App {
             _ => art::Screen::Patch([255; 3]),
         };
         let mut parts = vec![self.desk(on.map(|d| d.key.as_str()), screen)];
-        if let Step::Place { missed } = step {
+        if let Step::Place { trouble } = step {
             parts.push(
                 widget::text::title3(format!("Put the meter on the {name}"))
                     .align_x(Alignment::Center)
                     .into(),
             );
-            if *missed {
-                parts.push(
-                    widget::warning(
-                        "The meter did not see this display. Check that it is on this one, facing the glass.",
-                    )
-                    .into(),
-                );
-            }
+            let wrong = trouble.map(|t| match t {
+                Trouble::NotSeen => {
+                    "The meter did not see this display. Check that it is on this one, facing the glass."
+                }
+                Trouble::NoMeter => "The meter did not answer. Check that it is plugged in.",
+            });
+            parts.extend(wrong.map(|w| widget::warning(w).into()));
             parts.push(centered_text(
                 "Near the middle, flat against the glass. Tilt the screen back a little so the meter rests on it.",
             ));

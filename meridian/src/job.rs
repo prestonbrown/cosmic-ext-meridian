@@ -126,7 +126,7 @@ pub fn find_displays(demo: bool) -> Vec<DisplayPlan> {
         d.desk = desk.iter().find(|(name, _)| *name == d.connector).map(|(_, at)| *at);
     }
     // From left to right, as they stand.
-    found.sort_by_key(|d| d.desk.map(|at| at.at));
+    found.sort_by_key(|d| (d.desk.is_none(), d.desk.map(|at| at.at)));
     found
 }
 

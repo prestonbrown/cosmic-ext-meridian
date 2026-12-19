@@ -67,11 +67,11 @@ impl DisplayPlan {
     /// "40-inch DELL U4025QW".
     pub fn sized_name(&self) -> String {
         match self.desk {
-            Some(Desk { size: (w, h), .. }) => {
+            Some(Desk { size: Some((w, h)), .. }) => {
                 let inches = f64::from(w).hypot(f64::from(h)) / 25.4;
                 format!("{inches:.0}-inch {}", self.name)
             }
-            None => self.name.clone(),
+            _ => self.name.clone(),
         }
     }
 }
@@ -119,12 +119,20 @@ pub struct Balance {
     pub luminance: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// The readings do not follow what the display shows.
+    NotSeen,
+    /// The meter cannot be started, as when it was unplugged to move it.
+    NoMeter,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     /// The user is to put the meter on the display. Nothing is covered or measured until
-    /// `Continue`. `missed` means the last try did not find the meter there.
+    /// `Continue`. `trouble` is why the last try did not work.
     Place {
-        missed: bool,
+        trouble: Option<Trouble>,
     },
     Starting,
     Adjust,
@@ -466,18 +474,22 @@ impl Session<'_> {
     }
 
     /// Asks for the meter to be put on the display, and covers the display only once the user
-    /// says it is there. Asks again when the readings do not follow the screen.
+    /// says it is there. Asks again when the meter cannot be found there.
     fn place(&mut self, display: &DisplayPlan) -> Result<(Station, Box<dyn Meter>, Xyz)> {
-        let mut missed = false;
+        let mut trouble = None;
         loop {
-            self.wait_for_continue(Step::Place { missed })?;
+            self.wait_for_continue(Step::Place { trouble })?;
             self.step(Step::Starting)?;
-            let mut meter = self.rig.meter(display)?;
+            let Ok(mut meter) = self.rig.meter(display) else {
+                self.check_cancel()?;
+                trouble = Some(Trouble::NoMeter);
+                continue;
+            };
             let mut station = self.rig.open(display)?;
             if let Some(white) = self.find_meter(&mut station, &mut meter)? {
                 return Ok((station, meter, white));
             }
-            missed = true;
+            trouble = Some(Trouble::NotSeen);
         }
     }
 
@@ -944,7 +956,7 @@ mod tests {
                 first,
                 Event::Step {
                     display: 0,
-                    step: Step::Place { missed: false },
+                    step: Step::Place { trouble: None },
                     ..
                 }
             ),
@@ -955,21 +967,30 @@ mod tests {
     }
 
     #[test]
-    fn a_meter_that_is_somewhere_else_is_asked_for_again() {
-        let rig = FakeRig::two_displays();
-        rig.misplace_meter_for(2);
-        let mut p = plan(&rig, Goal::Vivid, dirs("missed"));
-        p.displays.truncate(1);
-        let run = play(rig, p, Command::Undo, None);
-        assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
-        let places = run.events.iter().filter_map(|e| match e {
-            Event::Step {
-                step: Step::Place { missed },
-                ..
-            } => Some(*missed),
-            _ => None,
-        });
-        assert_eq!(places.collect::<Vec<_>>(), [false, true]);
+    fn a_meter_that_is_not_there_is_asked_for_again() {
+        type Setup = fn(&FakeRig);
+        let cases: [(&str, Setup, Trouble); 3] = [
+            ("dark", |r| r.misplace_meter_for(2, 0.4), Trouble::NotSeen),
+            // On the other display, which keeps its light whatever this one shows.
+            ("lit", |r| r.misplace_meter_for(6, 100.0), Trouble::NotSeen),
+            ("unplugged", |r| r.unplug_meter_for(1), Trouble::NoMeter),
+        ];
+        for (name, setup, expected) in cases {
+            let rig = FakeRig::two_displays();
+            setup(&rig);
+            let mut p = plan(&rig, Goal::Vivid, dirs(name));
+            p.displays.truncate(1);
+            let run = play(rig, p, Command::Undo, None);
+            assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone, "{name}");
+            let places = run.events.iter().filter_map(|e| match e {
+                Event::Step {
+                    step: Step::Place { trouble },
+                    ..
+                } => Some(*trouble),
+                _ => None,
+            });
+            assert_eq!(places.collect::<Vec<_>>(), [None, Some(expected)], "{name}");
+        }
     }
 
     #[test]
@@ -977,7 +998,7 @@ mod tests {
         let rig = FakeRig::two_displays();
         let mut p = plan(&rig, Goal::Vivid, dirs("estimate"));
         p.patches = 100;
-        let place = Step::Place { missed: false };
+        let place = Step::Place { trouble: None };
         // 15 s start, 55 s adjust, 2 s profile; 100 patches of 4.6 s and 16 checks of 3.2 s.
         let near = |got: Later, fixed: f64, readings: f64| {
             assert!(
@@ -1050,7 +1071,7 @@ mod tests {
         let asked = run.events.iter().filter_map(|e| match e {
             Event::Step {
                 display,
-                step: Step::Place { missed: false },
+                step: Step::Place { trouble: None },
                 ..
             } => Some(*display),
             _ => None,

@@ -16,7 +16,7 @@ ddc-i2c = { version = "0.2.2", features = ["with-linux"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 cosmic-text = "0.14"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "termios"] }
 smithay-client-toolkit = { version = "0.20.0", default-features = false, features = ["xkbcommon"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32.9", features = ["client", "staging", "unstable"] }

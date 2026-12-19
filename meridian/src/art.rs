@@ -1,7 +1,9 @@
 //! Drawings: the user's displays as they stand on the desk, and a picture for each goal.
 
 use std::fmt::Write;
+use std::sync::LazyLock;
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use cosmic::widget::svg::Handle;
 use meridian_core::goal::Goal;
 use meridian_hw::patch::Desk;
@@ -53,22 +55,32 @@ struct Rect {
 fn arrange(monitors: &[Monitor]) -> (Vec<Rect>, f64) {
     const EDGE: f64 = 8.0;
     const STAND: f64 = 32.0;
-    let mut right = 0.0;
-    let on_desktop: Vec<Rect> = monitors
-        .iter()
-        .map(|m| {
-            let ((x, y), (w, h)) = m.desk.map_or(((right, 0.0), USUAL), |d| {
-                ((f64::from(d.at.0), f64::from(d.at.1)), d.extent)
-            });
-            right = f64::max(right, x + f64::from(w));
-            Rect {
-                x,
-                y,
+    let known = |m: &Monitor| {
+        m.desk.map(|d| Rect {
+            x: f64::from(d.at.0),
+            y: f64::from(d.at.1),
+            w: f64::from(d.extent.0),
+            h: f64::from(d.extent.1),
+        })
+    };
+    let mut right = monitors.iter().filter_map(known).map(|r| r.x + r.w).fold(0.0, f64::max);
+    let mut on_desktop: Vec<Rect> = Vec::new();
+    for m in monitors {
+        // A display whose place is unknown, or that mirrors another one, goes to the right.
+        let place = known(m).filter(|r| !on_desktop.iter().any(|o| covers(*o, *r)));
+        let place = place.unwrap_or_else(|| {
+            let (w, h) = m.desk.map_or(USUAL, |d| d.extent);
+            let r = Rect {
+                x: right,
+                y: 0.0,
                 w: f64::from(w),
                 h: f64::from(h),
-            }
-        })
-        .collect();
+            };
+            right += r.w;
+            r
+        });
+        on_desktop.push(place);
+    }
     let all = around(&on_desktop);
     let stacked = on_desktop.iter().any(|a| on_desktop.iter().any(|b| is_over(*a, *b)));
     let most = f64::from(if stacked { TALL } else { DESK.1 }) - STAND;
@@ -108,66 +120,34 @@ fn around(rects: &[Rect]) -> Rect {
         })
 }
 
+/// Whether they share more than a sliver.
+fn covers(a: Rect, b: Rect) -> bool {
+    let shared = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) - a0.max(b0);
+    shared(a.x, a.x + a.w, b.x, b.x + b.w) > a.w.min(b.w) * 0.1
+        && shared(a.y, a.y + a.h, b.y, b.y + b.h) > a.h.min(b.h) * 0.1
+}
+
 /// Whether `b` stands below `a`, so that `a` has no stand of its own.
 fn is_over(a: Rect, b: Rect) -> bool {
     a.y + a.h <= b.y && a.x < b.x + b.w && b.x < a.x + a.w
 }
 
-/// Dawn over a globe with its meridians, filling `r`.
-fn dawn(out: &mut String, r: Rect, id: &str) {
+/// A photo as SVG can hold it. `assets/README.md` says where each is from.
+fn photo(jpeg: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(jpeg))
+}
+
+static WALLPAPER: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../assets/desk.jpg")));
+static LORIKEET: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../assets/lorikeet.jpg")));
+static LORIKEET_VIVID: LazyLock<String> = LazyLock::new(|| photo(include_bytes!("../assets/lorikeet-vivid.jpg")));
+
+/// A photo filling `r`, cropped to its shape.
+fn image(out: &mut String, photo: &str, r: Rect) {
     let Rect { x, y, w, h } = r;
-    let (cx, horizon) = (x + w / 2.0, y + h * 0.60);
-    let radius = w * 0.62;
-    let cy = horizon + radius;
     let _ = write!(
         out,
-        r##"<defs>
-<linearGradient id="sky{id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141a52"/><stop offset=".3" stop-color="#5a35c9"/><stop offset=".52" stop-color="#e8467c"/><stop offset=".68" stop-color="#ff8a3d"/><stop offset="1" stop-color="#ffd166"/></linearGradient>
-<radialGradient id="sun{id}" gradientUnits="userSpaceOnUse" cx="{cx}" cy="{horizon}" r="{sun}"><stop offset="0" stop-color="#fff6d8"/><stop offset=".18" stop-color="#ffd98a" stop-opacity=".85"/><stop offset="1" stop-color="#ff8a3d" stop-opacity="0"/></radialGradient>
-<radialGradient id="sea{id}" gradientUnits="userSpaceOnUse" cx="{left}" cy="{y}" r="{wash}"><stop offset="0" stop-color="#12d6c5" stop-opacity=".75"/><stop offset="1" stop-color="#12d6c5" stop-opacity="0"/></radialGradient>
-<radialGradient id="dusk{id}" gradientUnits="userSpaceOnUse" cx="{right}" cy="{y}" r="{wash}"><stop offset="0" stop-color="#2f7bff" stop-opacity=".8"/><stop offset="1" stop-color="#2f7bff" stop-opacity="0"/></radialGradient>
-<linearGradient id="globe{id}" gradientUnits="userSpaceOnUse" x1="0" y1="{horizon}" x2="0" y2="{bottom}"><stop offset="0" stop-color="#4a2a86"/><stop offset=".35" stop-color="#1d2152"/><stop offset="1" stop-color="#0c1030"/></linearGradient>
-</defs>
-<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="url(#sky{id})"/>
-<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="url(#sea{id})"/>
-<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="url(#dusk{id})"/>
-<circle cx="{cx}" cy="{horizon}" r="{sun}" fill="url(#sun{id})"/>
-<circle cx="{cx}" cy="{cy}" r="{radius}" fill="url(#globe{id})" stroke="#ffe2a8" stroke-width="1.6"/>"##,
-        sun = h * 0.75,
-        left = x + w * 0.04,
-        right = x + w * 0.96,
-        wash = w * 0.42,
-        bottom = y + h,
+        r##"<image x="{x}" y="{y}" width="{w}" height="{h}" preserveAspectRatio="xMidYMid slice" href="{photo}"/>"##
     );
-    for part in [0.12, 0.3, 0.52, 0.78] {
-        let _ = write!(
-            out,
-            r##"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{radius}" fill="none" stroke="#ffd9a0" stroke-opacity=".38" stroke-width=".9"/>"##,
-            radius * part
-        );
-    }
-    let _ = write!(
-        out,
-        r##"<path d="M{cx} {horizon}V{}" stroke="#fff3d6" stroke-width="1.6"/>"##,
-        y + h
-    );
-    for (dx, dy, size) in [
-        (0.12, 0.30, 0.8),
-        (0.22, 0.14, 1.1),
-        (0.34, 0.24, 0.7),
-        (0.45, 0.10, 0.9),
-        (0.60, 0.17, 1.2),
-        (0.71, 0.28, 0.7),
-        (0.82, 0.12, 0.9),
-        (0.91, 0.33, 1.0),
-    ] {
-        let _ = write!(
-            out,
-            r##"<circle cx="{}" cy="{}" r="{size}" fill="#fff" fill-opacity=".8"/>"##,
-            x + w * dx,
-            y + h * dy
-        );
-    }
 }
 
 fn stand(out: &mut String, r: Rect, height: f64) {
@@ -258,7 +238,7 @@ fn desk_svg(monitors: &[Monitor], together: bool) -> String {
             r.h + 10.0
         );
         match m.screen {
-            Screen::Picture => dawn(&mut out, if together { all } else { r }, &i.to_string()),
+            Screen::Picture => image(&mut out, &WALLPAPER, if together { all } else { r }),
             Screen::Patch([red, green, blue]) => {
                 let _ = write!(
                     out,
@@ -280,75 +260,97 @@ fn desk_svg(monitors: &[Monitor], together: bool) -> String {
     out
 }
 
-/// The displays in a row. `together` runs one picture across all of them.
+/// The displays as the desktop arranges them. `together` runs one picture across all of them.
 pub fn desk(monitors: &[Monitor], together: bool) -> Handle {
     Handle::from_memory(desk_svg(monitors, together).into_bytes())
 }
 
+/// The same photo, as each goal treats it.
 pub fn goal(goal: Goal) -> Handle {
-    let (w, h) = CARD;
-    let body = match goal {
-        Goal::Vivid => vivid(),
-        Goal::Accurate => accurate(),
-        Goal::Photo => PHOTO.into(),
-        Goal::Print => PRINT.into(),
-    };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">{body}</svg>"##
+    static CARDS: LazyLock<[Handle; 4]> = LazyLock::new(|| {
+        Goal::ALL.map(|goal| {
+            let (w, h) = CARD;
+            let mut svg =
+                format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">"##);
+            match goal {
+                Goal::Vivid => image(&mut svg, &LORIKEET_VIVID, WHOLE_CARD),
+                Goal::Accurate => accurate(&mut svg),
+                Goal::Photo => editor(&mut svg),
+                Goal::Print => print(&mut svg),
+            }
+            svg.push_str("</svg>");
+            Handle::from_memory(svg.into_bytes())
+        })
+    });
+    let at = Goal::ALL.iter().position(|g| *g == goal).unwrap_or(0);
+    CARDS[at].clone()
+}
+
+const WHOLE_CARD: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: CARD.0 as f64,
+    h: CARD.1 as f64,
+};
+
+/// The photo as it is, with a strip of reference colors.
+fn accurate(out: &mut String) {
+    const REFERENCE: [&str; 8] = [
+        "#af363c", "#d67e2c", "#e7c71f", "#469449", "#0885a1", "#383d96", "#bb5695", "#f3f3f2",
+    ];
+    image(out, &LORIKEET, WHOLE_CARD);
+    out.push_str(r##"<rect x="9" y="66" width="130" height="13" rx="3" fill="#16171a" fill-opacity=".88"/>"##);
+    for (i, color) in REFERENCE.iter().enumerate() {
+        let _ = write!(
+            out,
+            r##"<rect x="{}" y="68.5" width="13" height="8" rx="1.2" fill="{color}"/>"##,
+            12 + i * 16
+        );
+    }
+}
+
+/// The photo open in an editor: crop frame, histogram and sliders.
+fn editor(out: &mut String) {
+    out.push_str(r##"<rect width="148" height="84" fill="#1a1b1e"/>"##);
+    image(
+        out,
+        &LORIKEET,
+        Rect {
+            x: 6.0,
+            y: 10.0,
+            w: 94.0,
+            h: 64.0,
+        },
     );
-    Handle::from_memory(svg.into_bytes())
+    out.push_str(
+        r##"<g fill="none" stroke="#fff"><path d="M37.3 10v64M68.6 10v64M6 31.3h94M6 52.6h94" stroke-opacity=".35" stroke-width=".6"/><path d="M5 20V9h11M90 9h11v11M101 64v11H90M16 75H5V64" stroke-width="2"/></g>
+<rect x="106" y="10" width="37" height="26" rx="2" fill="#0d0e10"/>
+<g fill-opacity=".75"><path d="M107 35c5-1 7-17 12-16s6 12 10 12 8-6 13-1v5z" fill="#3b82f6"/><path d="M107 35c6 0 10-6 14-15s8 8 11 11 7 2 10 3v1z" fill="#22c55e"/><path d="M107 35c9 0 13-4 18-8s7-11 11-9 4 12 6 15v2z" fill="#ef4444"/></g>
+<g stroke-linecap="round" stroke-width="1.6"><path d="M108 46h33M108 56h33M108 66h33" stroke="#4a4d55"/><path d="M108 46h20M108 56h11M108 66h26" stroke="#ffb020"/></g>
+<g fill="#fff"><circle cx="128" cy="46" r="2.8"/><circle cx="119" cy="56" r="2.8"/><circle cx="134" cy="66" r="2.8"/></g>"##,
+    );
 }
 
-/// Ribbons of pure color.
-fn vivid() -> String {
-    let mut out = String::from(r##"<rect width="148" height="84" fill="#12002e"/>"##);
-    let colors = [
-        "#ff1744", "#ff6d00", "#ffd600", "#00e676", "#00e5ff", "#2979ff", "#d500f9",
-    ];
-    for (i, color) in colors.iter().enumerate() {
-        let y = 2.0 + i as f64 * 12.0;
-        let _ = write!(
-            out,
-            r##"<path d="M-6 {}C36 {} 62 {} 88 {}S134 {} 156 {}" fill="none" stroke="{color}" stroke-width="13.5"/>"##,
-            y + 14.0,
-            y - 20.0,
-            y + 34.0,
-            y + 6.0,
-            y - 14.0,
-            y + 4.0
-        );
-    }
-    out
+/// The photo as a print under a warm lamp.
+fn print(out: &mut String) {
+    out.push_str(
+        r##"<defs><radialGradient id="lamp" cx=".42" cy=".3" r=".9"><stop offset="0" stop-color="#d9c3a0"/><stop offset=".6" stop-color="#a58a68"/><stop offset="1" stop-color="#5f4c39"/></radialGradient></defs>
+<rect width="148" height="84" fill="url(#lamp)"/><g transform="rotate(-4 74 42)">
+<rect x="27" y="10" width="100" height="70" rx="1" fill="#2a1d10" fill-opacity=".18"/><rect x="25.5" y="8.5" width="100" height="70" rx="1" fill="#2a1d10" fill-opacity=".22"/><rect x="23" y="6" width="100" height="70" fill="#fdf6e8"/>"##,
+    );
+    image(
+        out,
+        &LORIKEET,
+        Rect {
+            x: 29.0,
+            y: 12.0,
+            w: 88.0,
+            h: 52.0,
+        },
+    );
+    // Ink on paper is warmer and has less contrast than a screen.
+    out.push_str(r##"<rect x="29" y="12" width="88" height="52" fill="#f3d9a8" fill-opacity=".2"/></g>"##);
 }
-
-/// A color checker.
-fn accurate() -> String {
-    let mut out = String::from(r##"<rect width="148" height="84" fill="#202226"/>"##);
-    let colors = [
-        "#735244", "#c29682", "#627a9d", "#576c43", "#8580b1", "#67bdaa", "#d67e2c", "#505ba6", "#c15a63", "#5e3c6c",
-        "#9dbc40", "#e0a32e", "#383d96", "#469449", "#af363c", "#e7c71f", "#bb5695", "#0885a1", "#f3f3f2", "#c8c8c8",
-        "#a0a0a0", "#7a7a79", "#555555", "#343434",
-    ];
-    for (i, color) in colors.iter().enumerate() {
-        let (x, y) = (17 + i % 6 * 20, 5 + i / 6 * 19);
-        let _ = write!(
-            out,
-            r##"<rect x="{x}" y="{y}" width="16" height="16" rx="2" fill="{color}"/>"##
-        );
-    }
-    out
-}
-
-const PHOTO: &str = r##"<defs><linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f6fb5"/><stop offset=".6" stop-color="#9fc9e8"/><stop offset="1" stop-color="#fbe3c0"/></linearGradient></defs>
-<rect width="148" height="84" fill="url(#a)"/><circle cx="106" cy="24" r="8" fill="#fff4d2"/>
-<path d="M0 60L30 26 46 44 68 16 104 62z" fill="#6f86a8"/><path d="M68 16l10 13-7-2-5 6-6-5z" fill="#f4f8fc"/><path d="M30 26l6 7-5-1-6 4z" fill="#f4f8fc"/>
-<path d="M60 64L102 34 148 66V84H60z" fill="#4c6a7d"/><path d="M0 58C30 50 52 66 84 62S130 60 148 66V84H0z" fill="#2f5d46"/>
-<path d="M0 72C40 64 80 78 148 72V84H0z" fill="#1d4032"/>"##;
-
-const PRINT: &str = r##"<rect width="148" height="84" fill="#b9aa94"/>
-<g transform="rotate(-5 74 42)"><rect x="40" y="10" width="72" height="68" fill="#000" fill-opacity=".22"/><rect x="36" y="6" width="72" height="68" fill="#fffaf0"/>
-<rect x="42" y="12" width="60" height="42" fill="#f0c28a"/><path d="M42 44l18-18 12 12 10-8 20 18v6H42z" fill="#8a5a44"/><circle cx="88" cy="22" r="5" fill="#fff0d0"/>
-<circle cx="50" cy="64" r="4" fill="#00a3d7"/><circle cx="62" cy="64" r="4" fill="#d9308a"/><circle cx="74" cy="64" r="4" fill="#f7d417"/><circle cx="86" cy="64" r="4" fill="#25221f"/></g>"##;
 
 #[cfg(test)]
 mod tests {
@@ -356,11 +358,7 @@ mod tests {
 
     fn monitor(at: (i32, i32), extent: (u32, u32)) -> Monitor {
         Monitor {
-            desk: Some(Desk {
-                at,
-                extent,
-                size: (600, 340),
-            }),
+            desk: Some(Desk { at, extent, size: None }),
             screen: Screen::Picture,
             badge: None,
             meter: false,
@@ -382,6 +380,8 @@ mod tests {
                 monitor((2560, 0), (1080, 1920)),
             ],
             vec![wide, unknown],
+            vec![unknown, wide, unknown],
+            vec![wide, wide],
         ];
         for set in sets {
             let (places, height) = arrange(&set);
@@ -395,8 +395,8 @@ mod tests {
                         || b.y + b.h < a.y - 10.0;
                     assert!(apart, "{a:?} touches {b:?}");
                     if let (Some(p), Some(q)) = (set[i].desk, set[j].desk) {
-                        assert_eq!(p.at.0 < q.at.0, a.x < b.x);
-                        assert_eq!(p.at.1 < q.at.1, a.y < b.y);
+                        assert!(p.at.0 >= q.at.0 || a.x < b.x, "{a:?} {b:?}");
+                        assert!(p.at.1 >= q.at.1 || a.y < b.y, "{a:?} {b:?}");
                     }
                 }
             }

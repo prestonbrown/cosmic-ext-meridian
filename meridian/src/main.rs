@@ -299,7 +299,7 @@ impl App {
         self.notice = None;
         let plan = meridian_hw::eye::Plan {
             displays: moving.clone(),
-            beside: beside.sized_name(),
+            beside: beside.clone(),
             dirs,
         };
         let job = Job::by_eye(plan, self.demo);
@@ -954,15 +954,8 @@ impl App {
         .align_x(Alignment::Center)
         .width(Length::Fill);
         let chosen = s.target().luminance;
-        let standard = s.goal.target().luminance;
-        let mut about = words::brightness(chosen, standard);
-        if chosen > standard {
-            about.push_str(if s.matching && self.displays.len() > 1 {
-                ", if every display can"
-            } else {
-                ", if the display can"
-            });
-        }
+        let mut about = words::brightness(chosen, s.goal.target().luminance);
+        about.push_str(", from the next calibration on");
         let brightness = widget::slider(80..=300, chosen.round() as i32, Message::Luminance)
             .step(10)
             .width(Length::Fixed(200.0));

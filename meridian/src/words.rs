@@ -45,7 +45,10 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, now: u64) -> (bool, Strin
         .filter(|e| calibration.is_none_or(|c| e.taken_at >= c.taken_at))
         .map(|e| {
             let when = age(now.saturating_sub(e.taken_at));
-            format!("matched by eye with the {}, {when}", e.beside)
+            match &e.beside {
+                Some(beside) => format!("matched by eye with the {beside}, {when}"),
+                None => format!("brightness set by eye, {when}"),
+            }
         });
     let Some(calibration) = calibration else {
         return (
@@ -215,7 +218,7 @@ mod tests {
         assert!(!status(&drifted, None, 3 * day).0);
         let eye = |taken_at| ByEye {
             taken_at,
-            beside: "Other".into(),
+            beside: Some("Other".into()),
             brightness: 40,
             gains: None,
         };

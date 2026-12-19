@@ -10,16 +10,16 @@ use anyhow::{Context, Result, bail};
 use meridian_core::ddc::{MonitorControl, Snapshot, Vcp};
 use meridian_core::eye::Look;
 
-use crate::session;
 use crate::session::{Dirs, DisplayPlan, Ending, Rig, SRGB_PRESET, capture, now, restore_leftovers};
 use crate::store::{self, ByEye};
+use crate::{recovery, session};
 
 #[derive(Debug, Clone)]
 pub struct Plan {
     /// The displays to move, one after another.
     pub displays: Vec<DisplayPlan>,
-    /// What the user calls the display they are compared with.
-    pub beside: String,
+    /// The display that looks right, which they are compared with.
+    pub beside: DisplayPlan,
     pub dirs: Dirs,
 }
 
@@ -27,6 +27,34 @@ pub struct Plan {
 pub struct Setting {
     pub look: Look,
     pub brightness: u16,
+    /// The brightness of the display that looks right. `None` when it cannot be changed: it has
+    /// no such control, or an earlier display was already matched to it.
+    pub beside: Option<u16>,
+}
+
+/// The display that looks right, while its brightness can be changed.
+struct Beside {
+    control: Box<dyn MonitorControl>,
+    before: Snapshot,
+}
+
+impl Beside {
+    fn new(plan: &Plan, rig: &mut dyn Rig) -> Option<Self> {
+        let mut control = rig.control(&plan.beside).ok().flatten()?;
+        let before = Snapshot::before_brightness(&mut control).ok()?;
+        Some(Self { control, before })
+    }
+
+    /// Saves how it was before the first change.
+    fn set(&mut self, brightness: u16, plan: &Plan, snapshots: &mut Vec<(usize, Snapshot)>) -> Result<()> {
+        let index = plan.displays.len();
+        if !snapshots.iter().any(|(i, _)| *i == index) {
+            recovery::save(&plan.dirs.recovery, &plan.beside, &self.before)
+                .with_context(|| format!("the settings of {} could not be saved", plan.beside.name))?;
+            snapshots.push((index, self.before.clone()));
+        }
+        Ok(self.control.set(Vcp::Brightness, brightness)?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,14 +86,17 @@ pub struct Channels {
 
 /// Runs until `Keep` or `Undo`. Unless it ends with `Kept`, every setting is put back.
 pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
-    restore_leftovers(rig, &plan.displays, &plan.dirs.recovery)?;
+    // A snapshot of the display that looks right has the index after the others.
+    let all: Vec<DisplayPlan> = plan.displays.iter().chain([&plan.beside]).cloned().collect();
+    restore_leftovers(rig, &all, &plan.dirs.recovery)?;
     let mut snapshots = Vec::new();
     let result = moves(plan, rig, ch, &mut snapshots);
-    session::finish(result, rig, &plan.displays, &snapshots, &plan.dirs.recovery, &ch.cancel)
+    session::finish(result, rig, &all, &snapshots, &plan.dirs.recovery, &ch.cancel)
 }
 
 fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usize, Snapshot)>) -> Result<Ending> {
     let mut records = Vec::new();
+    let mut beside = Beside::new(plan, rig);
     for (index, display) in plan.displays.iter().enumerate() {
         let cannot = || {
             format!(
@@ -82,6 +113,7 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
         let start = Setting {
             look: Look::default(),
             brightness: control.get(Vcp::Brightness)?,
+            beside: beside.as_ref().map(|b| b.before.original.brightness),
         };
         let _ = ch.events.send(Event::Ready {
             display: index,
@@ -89,16 +121,35 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
             color,
         });
         let gains = color.then_some(slot.gains);
-        let (setting, ended) = follow(&mut control, gains, start, ch)?;
+        let mut set_beside = |brightness| match &mut beside {
+            Some(b) => b.set(brightness, plan, snapshots),
+            None => Ok(()),
+        };
+        let (setting, ended) = follow(&mut control, gains, start, &mut set_beside, ch)?;
         records.push((
             display,
             ByEye {
                 taken_at: now(),
-                beside: plan.beside.clone(),
+                beside: Some(plan.beside.sized_name()),
                 brightness: setting.brightness,
                 gains: gains.map(|g| setting.look.gains(g)),
             },
         ));
+        // A change now would undo the match just made.
+        if let Some(b) = beside.take()
+            && let Some(brightness) = setting.beside.filter(|now| *now != b.before.original.brightness)
+        {
+            let original = b.before.original;
+            records.push((
+                &plan.beside,
+                ByEye {
+                    taken_at: now(),
+                    beside: None,
+                    brightness,
+                    gains: (original.preset != SRGB_PRESET).then_some(original.gains),
+                },
+            ));
+        }
         match ended {
             Command::Undo => return Ok(Ending::Undone),
             Command::Keep => break,
@@ -121,11 +172,13 @@ fn moves(plan: &Plan, rig: &mut dyn Rig, ch: &Channels, snapshots: &mut Vec<(usi
     Ok(Ending::Kept)
 }
 
-/// Sets the display as the user moves it, and its color only with `gains`. Returns how it was left, and what ended it.
+/// Sets the display as the user moves it, and its color only with `gains`. Returns how it was
+/// left, and what ended it.
 fn follow(
     control: &mut Box<dyn MonitorControl>,
     gains: Option<[u16; 3]>,
     start: Setting,
+    set_beside: &mut dyn FnMut(u16) -> Result<()>,
     ch: &Channels,
 ) -> Result<(Setting, Command)> {
     let mut now = start;
@@ -157,6 +210,9 @@ fn follow(
             if wanted.brightness != now.brightness {
                 control.set(Vcp::Brightness, wanted.brightness)?;
             }
+            if let Some(brightness) = wanted.beside.filter(|b| now.beside != Some(*b)) {
+                set_beside(brightness)?;
+            }
             now = wanted;
         }
         if !matches!(command, Command::Set(_)) {
@@ -173,12 +229,12 @@ mod tests {
 
     use super::*;
     use crate::fake::FakeRig;
-    use crate::recovery;
 
     fn setting(warmth: i16, green: i16, brightness: u16) -> Setting {
         Setting {
             look: Look { warmth, green },
             brightness,
+            beside: None,
         }
     }
 
@@ -189,9 +245,16 @@ mod tests {
 
     fn play_on(mut rig: FakeRig, test: &str, first: usize, commands: &[Command]) -> (Result<Ending>, FakeRig, Plan) {
         let root = std::env::temp_dir().join(format!("meridian-eye-{}-{test}", std::process::id()));
+        let mut displays = rig.displays();
+        let mut beside = displays[0].clone();
+        if first == 0 {
+            // One that is not connected, and so cannot be changed.
+            beside.connector = "GONE".into();
+            beside.identity = "gone".into();
+        }
         let plan = Plan {
-            displays: rig.displays().split_off(first),
-            beside: "Other".into(),
+            displays: displays.split_off(first),
+            beside,
             dirs: Dirs {
                 data: root.join("data"),
                 profiles: root.join("icc"),
@@ -218,7 +281,7 @@ mod tests {
     }
 
     fn clean(plan: &Plan) {
-        for d in &plan.displays {
+        for d in plan.displays.iter().chain([&plan.beside]) {
             assert!(recovery::load(&plan.dirs.recovery, d).unwrap().is_none());
         }
         let _ = std::fs::remove_dir_all(plan.dirs.data.parent().unwrap());
@@ -236,9 +299,33 @@ mod tests {
         let kept = store::by_eye(&plan.dirs.data, &plan.displays[0].key).unwrap();
         let now = state(&rig, 1);
         assert_eq!((now.brightness, Some(now.gains)), (33, kept.gains));
-        assert_eq!((kept.brightness, kept.beside.as_str()), (33, "Other"));
+        assert_eq!((kept.brightness, kept.beside), (33, Some(plan.beside.sized_name())));
+        assert!(store::by_eye(&plan.dirs.data, &plan.beside.key).is_none());
         assert_eq!(now.gains, last.look.gains(state(&FakeRig::two_displays(), 1).gains));
         clean(&plan);
+    }
+
+    #[test]
+    fn the_display_that_looks_right_can_be_made_brighter_and_is_put_back_too() {
+        let before = state(&FakeRig::two_displays(), 0);
+        let both = Command::Set(Setting {
+            beside: Some(91),
+            ..setting(0, 0, 88)
+        });
+        for (name, end, kept) in [("both", Some(Command::Keep), true), ("both-closed", None, false)] {
+            let commands: Vec<Command> = [both].into_iter().chain(end).collect();
+            let (result, rig, plan) = play(name, 1, &commands);
+            assert_eq!(result.is_ok(), kept);
+            let brightness = if kept { 91 } else { before.brightness };
+            assert_eq!(state(&rig, 0), PanelState { brightness, ..before }, "{name}");
+            let record = store::by_eye(&plan.dirs.data, &plan.beside.key);
+            assert_eq!(
+                record.map(|r| (r.brightness, r.beside)),
+                kept.then_some((91, None)),
+                "{name}"
+            );
+            clean(&plan);
+        }
     }
 
     #[test]

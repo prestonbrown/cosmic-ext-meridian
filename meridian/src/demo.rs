@@ -63,7 +63,9 @@ impl Script {
             "cooler" => Message::Eye(Press::Move(Setting {
                 look: Look { warmth: -8, green: 0 },
                 brightness: 60,
+                beside: Some(50),
             })),
+            "both" => Message::Eye(Press::Both(90)),
             "same" => Message::Eye(Press::Keep),
             "different" => Message::Eye(Press::Undo),
             "recover" => Message::Recover,

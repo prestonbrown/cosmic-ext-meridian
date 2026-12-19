@@ -36,7 +36,7 @@ Every goal has a **Brightness** slider, for a brighter or dimmer result than the
 
 ## Matching by eye
 
-Meters can misread some panels, and two panels that measure the same can still look different. **Match by eye** fills both displays with the same white, gray or photo. You adjust one until it looks like the other. It needs no meter, and it can follow a calibration.
+Meters can misread some panels, and two panels that measure the same can still look different. **Match by eye** fills both displays with the same white, gray or photo. You adjust one until it looks like the other, and can make both brighter or dimmer together. It needs no meter, and it can follow a calibration.
 
 The result is your own judgment. Meridian records it as matched by eye and shows no accuracy for it.
 

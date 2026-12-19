@@ -29,6 +29,8 @@ pub enum Show {
 pub enum Press {
     Show(Show),
     Move(Setting),
+    /// Moves the brightness of the display that looks right, and the other one with it.
+    Both(u16),
     Reset,
     Next,
     Keep,
@@ -44,6 +46,9 @@ pub struct Compare {
     /// The one being moved and where it began, once it is ready.
     ready: Option<(usize, Setting)>,
     setting: Setting,
+    /// How far the moved display's brightness is above that of the one that looks right.
+    /// Kept apart from the setting, which stops at the ends of the control.
+    above: i32,
     show: Show,
     /// The color can be moved too, not only the brightness.
     color: bool,
@@ -63,7 +68,9 @@ impl Compare {
             setting: Setting {
                 look: Look::default(),
                 brightness: 0,
+                beside: None,
             },
+            above: 0,
             show: Show::White,
             color: true,
             covers: [None, None],
@@ -84,7 +91,7 @@ impl Compare {
                 break;
             }
             self.ready = Some((display, start));
-            (self.setting, self.color) = (start, color);
+            (self.setting, self.color, self.above) = (start, color, above(start));
             let find = |plan: &DisplayPlan| output(&plan.connector);
             let found = find(&self.beside).zip(self.moving.get(display).and_then(find));
             let Some((beside, moving)) = found else {
@@ -128,8 +135,25 @@ impl Compare {
         };
         match press {
             Press::Show(show) => self.show = show,
-            Press::Move(setting) => self.set(setting),
-            Press::Reset => self.set(start),
+            Press::Move(setting) => {
+                if setting.brightness != self.setting.brightness {
+                    self.above = above(setting);
+                }
+                self.set(setting);
+            }
+            Press::Both(brightness) => {
+                if self.setting.beside.is_some() {
+                    self.set(Setting {
+                        brightness: (i32::from(brightness) + self.above).clamp(0, 100) as u16,
+                        beside: Some(brightness),
+                        ..self.setting
+                    });
+                }
+            }
+            Press::Reset => {
+                self.above = above(start);
+                self.set(start);
+            }
             Press::Next => {
                 self.job.send(Command::Next);
                 self.ready = None;
@@ -261,6 +285,11 @@ impl Compare {
         }
         let brightness = widget::slider(0..=100, now.brightness, brightness);
         card.push(row("Dimmer", "Brighter", brightness.into()));
+        if let Some(beside) = now.beside {
+            let both = widget::slider(0..=100, beside, move |b| press(Press::Both(b)));
+            card.push(widget::text::heading("Both displays").into());
+            card.push(row("Dimmer", "Brighter", both.into()));
+        }
         card.push(
             widget::text::caption(if self.color {
                 "Look back and forth. Get the white right first, then check the photo."
@@ -302,6 +331,10 @@ fn row<'a>(less: &'a str, more: &'a str, slider: Element<'a, Message>) -> Elemen
     .spacing(12)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn above(setting: Setting) -> i32 {
+    i32::from(setting.brightness) - i32::from(setting.beside.unwrap_or_default())
 }
 
 fn uncover(cover: Option<(window::Id, WlOutput)>) -> Task<Message> {
@@ -373,7 +406,7 @@ mod tests {
         let beside = moving.remove(1);
         let plan = meridian_hw::eye::Plan {
             displays: moving.clone(),
-            beside: beside.name.clone(),
+            beside: beside.clone(),
             dirs: meridian_hw::session::Dirs {
                 data: root.join("data"),
                 profiles: root.join("icc"),
@@ -388,6 +421,21 @@ mod tests {
         let at = |brightness| Setting {
             look: Look::default(),
             brightness,
+            beside: compare.setting.beside,
+        };
+        // Past the end of the control and back again, the difference is as the user left it.
+        let moves = [Press::Move(at(61)), Press::Both(60)];
+        for press in moves {
+            drop(compare.press(press));
+        }
+        let before = compare.setting.brightness;
+        for press in [Press::Both(100), Press::Both(0), Press::Both(60)] {
+            drop(compare.press(press));
+        }
+        assert_eq!(compare.setting.brightness, before);
+        let at = |brightness| Setting {
+            brightness,
+            ..compare.setting
         };
         for press in [Press::Move(at(21)), Press::Keep, Press::Move(at(90)), Press::Undo] {
             drop(compare.press(press));

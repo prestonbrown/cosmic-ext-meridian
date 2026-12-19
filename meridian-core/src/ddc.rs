@@ -135,6 +135,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Enough to put the monitor back after only its brightness was changed. Writes nothing.
+    pub fn before_brightness(ctrl: &mut impl MonitorControl) -> Result<Self, DdcError> {
+        Ok(Self {
+            original: PanelState::read(ctrl)?,
+            user_slots: Vec::new(),
+            adjustable: None,
+        })
+    }
+
     /// Records the monitor's settings and leaves it in the preset where gain writes land.
     ///
     /// `save` gets the snapshot before the first write and again each time it knows more, so
@@ -144,11 +153,7 @@ impl Snapshot {
         ctrl: &mut impl MonitorControl,
         save: &mut dyn FnMut(&Self) -> Result<(), DdcError>,
     ) -> Result<Self, DdcError> {
-        let mut snap = Self {
-            original: PanelState::read(ctrl)?,
-            user_slots: Vec::new(),
-            adjustable: None,
-        };
+        let mut snap = Self::before_brightness(ctrl)?;
         save(&snap)?;
         match snap.find_adjustable(ctrl, save) {
             Ok(()) => Ok(snap),

@@ -191,7 +191,8 @@ and eyes differ on narrow-band light. Seen on 2026-12-19: the U4025QW and U3415W
 u'v' apart after matching, and the 40-inch looked yellower.
 
 The user names the display that looks right. The same white, gray or photo then covers both, and
-a card on the other one moves its warmth, green and brightness. The card stays away from the edge
+a card on the other one moves its warmth, green and brightness. A second brightness slider moves
+both displays and keeps the difference between them, until a first display has been matched. The card stays away from the edge
 between the displays. It uses the same gains, snapshot and undo as a calibration, and needs no
 meter. It is recorded as made by eye, with no accuracy. The next calibration replaces it.
 A display in its sRGB mode stays in it, so there only the brightness moves.

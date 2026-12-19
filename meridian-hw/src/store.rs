@@ -117,8 +117,9 @@ fn read_all<T: for<'a> Deserialize<'a>>(dir: &Path) -> Vec<T> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ByEye {
     pub taken_at: u64,
-    /// The display it was compared with.
-    pub beside: String,
+    /// The display it was compared with, or `None` when it was the one that looked right and
+    /// only its brightness was changed.
+    pub beside: Option<String>,
     pub brightness: u16,
     /// `None` in a mode that fixes them.
     pub gains: Option<[u16; 3]>,
@@ -179,13 +180,13 @@ mod tests {
         for (taken_at, beside) in [(2_000_000_000, "new"), (1_000_000_000, "old")] {
             let eye = ByEye {
                 taken_at,
-                beside: beside.into(),
+                beside: Some(beside.into()),
                 brightness: 40,
                 gains: None,
             };
             add_by_eye(&dir, "A", &eye).unwrap();
         }
-        assert_eq!(by_eye(&dir, "A").unwrap().beside, "new");
+        assert_eq!(by_eye(&dir, "A").unwrap().beside.as_deref(), Some("new"));
         let times: Vec<u64> = history(&dir, "A").iter().map(|r| r.taken_at).collect();
         assert_eq!(times, [900_000_000, 1_900_000_000]);
         assert!(history(&dir, "B").is_empty());

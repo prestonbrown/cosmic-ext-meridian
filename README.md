@@ -26,6 +26,8 @@ Meridian calibrates displays on the COSMIC desktop. It measures each display wit
 | Photo editing | D65 | 120 cd/m² | Everything the display has, with a more detailed profile |
 | Print matching | D50 | 100 cd/m² | Everything the display has, with a more detailed profile |
 
+Every goal has a **Brightness** slider, for a brighter or dimmer result than the table. Matching displays stay at what the dimmest one can reach.
+
 **Expert details** has the numbers behind the goal, the measurements and the history of each display.
 
 **Check** measures a calibrated display again and tells you whether it has drifted.

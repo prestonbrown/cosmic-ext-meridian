@@ -54,6 +54,7 @@ impl Script {
             "start" => Message::WarmedUp,
             "check" => Message::Check(0),
             "results" => Message::Results(0),
+            "brighter" => Message::Luminance(240),
             "eye" => Message::ByEye,
             "first" => Message::Beside(0),
             "second" => Message::Beside(1),

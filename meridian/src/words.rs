@@ -17,6 +17,16 @@ pub fn goal_detail(goal: Goal) -> &'static str {
     }
 }
 
+/// How a chosen brightness compares with the goal's own.
+pub fn brightness(chosen: f64, standard: f64) -> String {
+    let percent = ((chosen / standard - 1.0) * 100.0).round();
+    match percent {
+        0.0 => "Standard for this goal".into(),
+        p if p > 0.0 => format!("{p:.0}% brighter than standard"),
+        p => format!("{:.0}% dimmer than standard", -p),
+    }
+}
+
 pub fn age(seconds: u64) -> String {
     let count = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match seconds {
@@ -219,6 +229,13 @@ mod tests {
         assert_eq!(text, "Calibrated 2 days ago");
         let (ok, text) = status(&[], Some(&eye(0)), day);
         assert!(!ok && text.contains("by eye"), "{text}");
+    }
+
+    #[test]
+    fn brightness_is_told_against_the_goal() {
+        assert_eq!(brightness(160.0, 160.0), "Standard for this goal");
+        assert_eq!(brightness(240.0, 160.0), "50% brighter than standard");
+        assert_eq!(brightness(90.0, 120.0), "25% dimmer than standard");
     }
 
     #[test]

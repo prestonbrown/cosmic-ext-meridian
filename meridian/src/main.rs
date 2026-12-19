@@ -953,7 +953,22 @@ impl App {
         .spacing(12)
         .align_x(Alignment::Center)
         .width(Length::Fill);
-        let mut section = ui::section().add(goals);
+        let chosen = s.target().luminance;
+        let standard = s.goal.target().luminance;
+        let mut about = words::brightness(chosen, standard);
+        if chosen > standard {
+            about.push_str(if s.matching && self.displays.len() > 1 {
+                ", if every display can"
+            } else {
+                ", if the display can"
+            });
+        }
+        let brightness = widget::slider(80..=300, chosen.round() as i32, Message::Luminance)
+            .step(10)
+            .width(Length::Fixed(200.0));
+        let mut section = ui::section()
+            .add(goals)
+            .add(ui::item::builder("Brightness").description(about).control(brightness));
         if self.displays.len() > 1 {
             let mut item = ui::item::builder("Make my displays match");
             if s.matching && s.goal == Goal::Vivid {

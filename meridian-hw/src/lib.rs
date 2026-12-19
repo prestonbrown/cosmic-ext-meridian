@@ -6,6 +6,7 @@ pub mod fake;
 pub mod hardware;
 pub mod monitor;
 pub mod patch;
+pub mod progress;
 pub mod recovery;
 pub mod session;
 pub mod spotread;

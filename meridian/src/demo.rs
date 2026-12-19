@@ -39,6 +39,7 @@ impl Script {
             "calibrate" => Message::Calibrate(None),
             "start" => Message::WarmedUp,
             "check" => Message::Check(0),
+            "results" => Message::Results(0),
             "recover" => Message::Recover,
             "accept" => Message::KeepCurrent,
             goal => Message::Goal(

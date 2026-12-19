@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
@@ -14,6 +14,7 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -24,18 +25,22 @@ use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, Window
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_registry, delegate_seat,
-    delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
 };
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle, delegate_noop};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
+use crate::progress::Progress;
+
 const REPLY_LIMIT: Duration = Duration::from_secs(5);
+/// How often the bar and the time left are drawn again.
+const REDRAW: Duration = Duration::from_secs(1);
 /// Height of the strip along the bottom edge that the caption stays in, of the whole.
 const CAPTION: f32 = 0.07;
 
@@ -45,8 +50,8 @@ pub struct Scene {
     pub rgb: [u8; 3],
     pub title: String,
     pub detail: String,
-    /// 0 to 1, drawn as a bar.
-    pub progress: Option<f32>,
+    /// Drawn as a bar and the time left, which keep moving while the scene is shown.
+    pub progress: Option<Progress>,
 }
 
 enum Request {
@@ -143,6 +148,9 @@ struct App {
     seats: SeatState,
     shm: Shm,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// The user clicked the patch, and the pointer is still on it.
+    clicked: bool,
     keys: Keys,
     /// Logical size, once the compositor has given one.
     size: Option<(u32, u32)>,
@@ -150,6 +158,14 @@ struct App {
     fallback_size: Option<(i32, i32)>,
     closed: bool,
     waiting: Option<Sender<()>>,
+}
+
+fn interactivity(holds_keyboard: bool) -> KeyboardInteractivity {
+    if holds_keyboard {
+        KeyboardInteractivity::Exclusive
+    } else {
+        KeyboardInteractivity::None
+    }
 }
 
 fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
@@ -167,6 +183,8 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
         seats: SeatState::new(&globals, &qh),
         shm: Shm::bind(&globals, &qh)?,
         keyboard: None,
+        pointer: None,
+        clicked: false,
         keys,
         size: None,
         fallback_size: None,
@@ -186,6 +204,10 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
         })
         .with_context(|| format!("no output named {connector}"))?;
 
+    // With another display in use, the keyboard stays with whatever the user does there until
+    // they click the patch.
+    let shares_keyboard = app.outputs.outputs().count() > 1;
+    let mut holds_keyboard = !shares_keyboard;
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
     let inhibitor = inhibit.as_ref().map(|m| m.create_inhibitor(&surface, &qh, ()));
@@ -195,7 +217,7 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
             let layer = layers.create_layer_surface(&qh, surface, Layer::Overlay, name, Some(&output));
             layer.set_anchor(Anchor::all());
             layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            layer.set_keyboard_interactivity(interactivity(holds_keyboard));
             layer.commit();
             Cover::Layer(layer)
         }
@@ -211,14 +233,36 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
         }
     };
 
+    let asks_for_click = shares_keyboard && matches!(cover, Cover::Layer(_));
     let mut painter = Painter::new();
     let mut pool: Option<SlotPool> = None;
-    let mut next: Option<(Scene, Sender<()>)> = None;
+    let mut next: Option<(Scene, Option<Sender<()>>)> = None;
+    let mut showing: Option<(Scene, Instant)> = None;
     loop {
         match inbox.try_recv() {
-            Ok(Request::Show(scene, done)) => next = Some((scene, done)),
+            Ok(Request::Show(scene, done)) => next = Some((scene, Some(done))),
             Err(TryRecvError::Empty) => {}
             Ok(Request::Close) | Err(TryRecvError::Disconnected) => break,
+        }
+        if let Cover::Layer(layer) = &cover
+            && shares_keyboard
+            && holds_keyboard != app.clicked
+        {
+            holds_keyboard = app.clicked;
+            layer.set_keyboard_interactivity(interactivity(holds_keyboard));
+            layer.commit();
+            // The caption changes with it.
+            if next.is_none() {
+                next = showing.as_ref().map(|(scene, _)| (scene.clone(), None));
+            }
+        }
+        if next.is_none()
+            && app.waiting.is_none()
+            && let Some((scene, drawn)) = &showing
+            && scene.progress.is_some()
+            && drawn.elapsed() >= REDRAW
+        {
+            next = Some((scene.clone(), None));
         }
         // Nothing can be drawn until the compositor has given a size.
         if let Some((lw, lh)) = app.size
@@ -233,14 +277,19 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
                 None => pool.insert(SlotPool::new(bytes * 2, &app.shm)?),
             };
             let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888)?;
-            painter.paint(canvas, w as usize, h as usize, &scene);
+            let mut captioned = scene.clone();
+            if asks_for_click && !holds_keyboard && !scene.detail.is_empty() {
+                captioned.detail = format!("Click here to use the keyboard: {}", scene.detail);
+            }
+            painter.paint(canvas, w as usize, h as usize, &captioned);
             let surface = cover.surface();
             viewport.set_destination(lw as i32, lh as i32);
             buffer.attach_to(surface)?;
             surface.damage_buffer(0, 0, w, h);
             surface.frame(&qh, surface.clone());
             surface.commit();
-            app.waiting = Some(done);
+            app.waiting = done;
+            showing = Some((scene, Instant::now()));
         }
         // Waits at most 10 ms for the compositor, so requests are never left long.
         queue.flush()?;
@@ -314,7 +363,9 @@ impl Painter {
         let ink = caption_color(scene.rgb);
         let strip = h as f32 * CAPTION;
         let top = h as f32 - strip;
-        let caption = [scene.title.as_str(), scene.detail.as_str()]
+        let now = Instant::now();
+        let left = scene.progress.map(|p| p.left_words(now)).unwrap_or_default();
+        let caption = [scene.title.as_str(), &left, scene.detail.as_str()]
             .into_iter()
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
@@ -323,7 +374,7 @@ impl Painter {
         let widest = w as f32 * 0.95 / (caption.chars().count().max(1) as f32 * 0.6);
         let size = (strip * 0.3).min(widest);
         self.text(canvas, (w, h), &caption, top + strip * 0.15, size, (scene.rgb, ink));
-        if let Some(done) = scene.progress {
+        if let Some(done) = scene.progress.map(|p| p.fraction(now)) {
             let (left, wide) = (w * 3 / 8, w / 4);
             let filled = left + (wide as f32 * done.clamp(0.0, 1.0)) as usize;
             let y0 = (top + strip * 0.7) as usize;
@@ -451,6 +502,9 @@ impl SeatHandler for App {
         if what == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
         }
+        if what == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, what: Capability) {
         if what == Capability::Keyboard
@@ -458,8 +512,31 @@ impl SeatHandler for App {
         {
             k.release();
         }
+        if what == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            match event.kind {
+                PointerEventKind::Press { .. } => self.clicked = true,
+                PointerEventKind::Leave { .. } => self.clicked = false,
+                _ => {}
+            }
+        }
+    }
 }
 
 impl KeyboardHandler for App {
@@ -524,6 +601,7 @@ delegate_output!(App);
 delegate_shm!(App);
 delegate_seat!(App);
 delegate_keyboard!(App);
+delegate_pointer!(App);
 delegate_layer!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
@@ -536,6 +614,7 @@ delegate_noop!(App: ZwpIdleInhibitorV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::{Later, Pace, Work};
 
     fn at(canvas: &[u8], w: usize, x: usize, y: usize) -> [u8; 3] {
         let i = (y * w + x) * 4;
@@ -551,7 +630,7 @@ mod tests {
                 rgb,
                 title: "Measuring".into(),
                 detail: "Esc stops".into(),
-                progress: Some(0.5),
+                progress: Some(Pace::default().next(Instant::now(), Work::Fixed(60.0), Later::default())),
             };
             Painter::new().paint(&mut canvas, w, h, &scene);
             let strip = (h as f32 * (1.0 - CAPTION)) as usize;

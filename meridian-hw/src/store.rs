@@ -29,6 +29,15 @@ impl Accuracy {
     }
 }
 
+/// A color measured to check the profile, with white at Y = 1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    /// What the profile expects.
+    pub wanted: Xyz,
+    pub measured: Xyz,
+    pub delta_e: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     /// When the measurements were finished, in seconds since 1970.
@@ -42,6 +51,11 @@ pub struct Record {
     pub before: Option<Xyz>,
     pub delta_uv: f64,
     pub accuracy: Accuracy,
+    #[serde(default)]
+    pub checked: Vec<Checked>,
+    /// Full red, green and blue as measured.
+    #[serde(default)]
+    pub primaries: Option<[Xyz; 3]>,
     /// The brightness and gain settings, on monitors Meridian can control.
     pub brightness: Option<u16>,
     pub gains: Option<[u16; 3]>,
@@ -113,6 +127,8 @@ pub(crate) fn sample(taken_at: u64, kind: Kind) -> Record {
             average: 0.5,
             worst: 1.5,
         },
+        checked: Vec::new(),
+        primaries: None,
         brightness: Some(40),
         gains: Some([100, 94, 99]),
         profile: "/tmp/x.icc".into(),

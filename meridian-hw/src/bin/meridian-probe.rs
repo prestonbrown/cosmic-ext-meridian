@@ -16,7 +16,7 @@ use meridian_hw::hardware::HardwareRig;
 use meridian_hw::monitor::{Display, I2cMonitor, displays};
 use meridian_hw::patch::{PatchScreen, Scene};
 use meridian_hw::recovery;
-use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Event, Plan, Step, run};
+use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Event, Plan, run};
 use meridian_hw::spotread::SpotreadMeter;
 use meridian_hw::store::Kind;
 
@@ -203,16 +203,20 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
     let begun = Instant::now();
     let printer = std::thread::spawn(move || {
         for event in inbox {
-            let at = begun.elapsed().as_secs();
+            let at = begun.elapsed().as_secs_f64();
             match event {
                 Event::Step {
-                    step: Step::Measure { done, .. },
-                    ..
-                } if done % 20 != 0 => {}
-                Event::Step { display, step } => println!("{at:4} s  {}: {step:?}", names[display]),
+                    display,
+                    step,
+                    progress,
+                } => {
+                    let now = Instant::now();
+                    let (done, left) = (progress.fraction(now) * 100.0, progress.left_words(now));
+                    println!("{at:6.1} s  {done:3.0}%  {left}. {}: {step:?}", names[display]);
+                }
                 Event::Review(records) => {
                     for (display, r) in records {
-                        println!("{at:4} s  {}:", names[display]);
+                        println!("{at:6.1} s  {}:", names[display]);
                         describe("  white", r.white, r.target.white);
                         println!("  accuracy: {:?}", r.accuracy);
                         println!(

@@ -3,6 +3,7 @@
 #[cfg(debug_assertions)]
 mod demo;
 mod job;
+mod picture;
 mod settings;
 mod words;
 
@@ -12,11 +13,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cosmic::app::{Core, Task};
 use cosmic::dialog::file_chooser;
 use cosmic::iced::{Alignment, Color, Length, Size, Subscription};
+use cosmic::widget::image::Handle;
 use cosmic::widget::{self, settings as ui};
 use cosmic::{ApplicationExt as _, Element, theme};
 use meridian_core::goal::{Gamut, Goal};
 use meridian_hw::monitor;
-use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step, left_words};
+use meridian_hw::progress::Progress;
+use meridian_hw::session::{Balance, Command, Dirs, DisplayPlan, Ending, Event, Plan, Step};
 use meridian_hw::spotread::{self, MeterInfo};
 use meridian_hw::store::{self, Kind, Record};
 
@@ -61,6 +64,7 @@ enum Message {
     MeterType(usize, usize),
     Calibrate(Option<usize>),
     Check(usize),
+    Results(usize),
     WarmedUp,
     Command(Command),
     Cancel,
@@ -80,10 +84,37 @@ enum Page {
     Running {
         display: usize,
         step: Step,
+        progress: Option<Progress>,
     },
-    Review(Vec<(usize, Record)>),
+    Results(Results),
     /// Waiting for the session to finish after an answer or a cancel.
     Ending(&'static str),
+}
+
+/// Measurements to look at, each with its display's name.
+struct Results {
+    title: &'static str,
+    shown: Vec<(String, Record)>,
+    /// What every display shown can do, in one diagram.
+    ranges: Option<Handle>,
+    /// They were just made, and the user is to keep or undo them.
+    undecided: bool,
+}
+
+impl Results {
+    fn new(title: &'static str, shown: Vec<(String, Record)>, undecided: bool) -> Self {
+        let triangles: Vec<_> = shown
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, r))| Some((picture::line(i), picture::range_of(r)?)))
+            .collect();
+        Self {
+            title,
+            ranges: (!triangles.is_empty()).then(|| picture::ranges(&triangles)),
+            shown,
+            undecided,
+        }
+    }
 }
 
 struct Found {
@@ -246,6 +277,7 @@ impl App {
         self.page = Page::Running {
             display: 0,
             step: Step::Starting,
+            progress: None,
         };
     }
 
@@ -255,12 +287,29 @@ impl App {
         let result = job.result();
         for event in job.events() {
             match event {
-                Event::Step { display, step } if !job.canceled() => {
+                Event::Step {
+                    display,
+                    step,
+                    progress,
+                } if !job.canceled() => {
                     self.by_hand |= matches!(step, Step::Guide(_));
-                    self.page = Page::Running { display, step };
+                    self.page = Page::Running {
+                        display,
+                        step,
+                        progress: Some(progress),
+                    };
                 }
                 Event::Step { .. } => {}
-                Event::Review(records) => self.page = Page::Review(records),
+                Event::Review(records) => {
+                    let name = |i: usize| self.working_on.get(i).map_or(String::new(), |d| d.name.clone());
+                    let shown: Vec<_> = records.into_iter().map(|(i, r)| (name(i), r)).collect();
+                    let title = match (self.checking, shown.len()) {
+                        (true, _) => "Check finished",
+                        (false, 1) => "Your display is calibrated",
+                        (false, _) => "Your displays are calibrated",
+                    };
+                    self.page = Page::Results(Results::new(title, shown, !self.checking));
+                }
             }
         }
         let canceled = job.canceled();
@@ -463,6 +512,14 @@ impl cosmic::Application for App {
                     self.start(plan);
                 }
             }
+            Message::Results(index) => {
+                if let Some(d) = self.displays.get(index)
+                    && let Some(last) = d.history.last()
+                {
+                    let shown = vec![(d.plan.name.clone(), last.clone())];
+                    self.page = Page::Results(Results::new("Last results", shown, false));
+                }
+            }
             Message::WarmedUp => {
                 if let Page::WarmUp(plan) = std::mem::replace(&mut self.page, Page::Home) {
                     self.start(plan);
@@ -483,16 +540,16 @@ impl cosmic::Application for App {
                     job.cancel();
                     self.page = Page::Ending("Putting your settings back");
                 }
-                (None, Page::WarmUp(_)) => self.page = Page::Home,
+                (None, Page::WarmUp(_) | Page::Results(_)) => self.page = Page::Home,
                 _ => {}
             },
             Message::Tick => {
                 self.follow_job();
                 #[cfg(debug_assertions)]
-                if let Some(next) = self
-                    .script
-                    .next(self.job.is_some(), matches!(self.page, Page::Review(_)))
-                {
+                if let Some(next) = self.script.next(
+                    self.job.is_some(),
+                    matches!(&self.page, Page::Results(r) if r.undecided),
+                ) {
                     return self.update(next);
                 }
                 if self.demo || self.job.is_some() || self.recovering {
@@ -579,8 +636,12 @@ impl cosmic::Application for App {
         let page = match &self.page {
             Page::Home => self.home(),
             Page::WarmUp(_) => self.warm_up(),
-            Page::Running { display, step } => self.running(*display, step),
-            Page::Review(records) => self.review(records),
+            Page::Running {
+                display,
+                step,
+                progress,
+            } => self.running(*display, step, progress.as_ref()),
+            Page::Results(results) => self.results(results),
             Page::Ending(what) => centered(vec![
                 widget::progress_bar::indeterminate_circular().size(40.0).into(),
                 widget::text::title3(format!("{what}…")).into(),
@@ -734,6 +795,7 @@ impl App {
                 );
             }
             if d.history.iter().any(|r| r.kind == Kind::Calibration) {
+                buttons.push(widget::button::text("Results").on_press(Message::Results(i)).into());
                 let check = widget::button::standard("Check");
                 buttons.push(check.on_press_maybe(ready.then_some(Message::Check(i))).into());
             }
@@ -958,115 +1020,50 @@ impl App {
         ])
     }
 
-    fn running(&self, display: usize, step: &Step) -> Element<'_, Message> {
+    /// Every step has the same layout, around one bar for the whole run.
+    fn running(&self, display: usize, step: &Step, progress: Option<&Progress>) -> Element<'_, Message> {
         let name = self.working_on.get(display).map_or("", |d| d.name.as_str());
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
-        let mut title = |text: &'static str| parts.push(widget::text::title2(text).into());
-        let wait = || widget::progress_bar::indeterminate_linear().width(Length::Fill).into();
-        match step {
-            Step::Starting => {
-                title("Getting the meter ready");
-                parts.push(wait());
-            }
-            Step::Place => {
-                title("Hang the meter on the display");
-                parts.push(centered_text(format!(
-                    "Anywhere on {name} except the bottom edge. Tilt the screen back a little so the meter rests flat against it."
-                )));
-                parts.push(wait());
-            }
-            Step::Adjust => {
-                title("Adjusting brightness and color");
-                parts.push(centered_text(format!(
-                    "{name} will change while this runs. It takes about a minute."
-                )));
-                parts.push(wait());
-            }
-            Step::Guide(balance) => {
-                title("Adjust the monitor's own controls");
-                parts.push(widget::text::title3(balance.advice()).into());
-                parts.push(guide_bars(balance));
-                parts.push(centered_text(
-                    "Use the buttons on the monitor. Center every bar, then continue.",
-                ));
-                let done = widget::button::suggested("Continue");
-                parts.push(done.on_press(Message::Command(Command::Continue)).into());
-            }
-            Step::Measure {
-                done,
-                total,
-                seconds_left,
-            } => {
-                title("Measuring");
-                parts.push(bar(*done as f32 / (*total).max(1) as f32));
-                parts.push(centered_text(format!("{} left", left_words(*seconds_left))));
-            }
-            Step::Profile => {
-                title("Building the color profile");
-                parts.push(wait());
-            }
-            Step::Verify => {
-                title("Checking the result");
-                parts.push(wait());
-            }
-        }
         if self.working_on.len() > 1 {
             let at = format!("{name}, display {} of {}", display + 1, self.working_on.len());
-            parts.insert(0, widget::text::caption(at).into());
+            parts.push(widget::text::caption(at).into());
+        }
+        let title = match step {
+            Step::Starting => "Getting the meter ready",
+            Step::Place => "Hang the meter on the display",
+            Step::Adjust => "Adjusting brightness and color",
+            Step::Guide(_) => "Adjust the monitor's own controls",
+            Step::Measure { .. } => "Measuring colors",
+            Step::Profile => "Building the color profile",
+            Step::Verify { .. } => "Checking the result",
+        };
+        parts.push(widget::text::title2(title).into());
+        if let Step::Guide(balance) = step {
+            parts.push(widget::text::title3(balance.advice()).into());
+            parts.push(guide_bars(balance));
+            parts.push(centered_text(
+                "Use the buttons on the monitor. Center every bar, then continue.",
+            ));
+            let done = widget::button::suggested("Continue");
+            parts.push(done.on_press(Message::Command(Command::Continue)).into());
+        } else {
+            let now = Instant::now();
+            parts.push(bar(progress.map_or(0.0, |p| p.fraction(now))));
+            parts.push(centered_text(progress.map_or(String::new(), |p| p.left_words(now))));
+        }
+        match step {
+            Step::Place => parts.push(centered_text(format!(
+                "Anywhere on {name} except the bottom edge. Tilt the screen back a little so the meter rests flat against it."
+            ))),
+            Step::Adjust => parts.push(centered_text(format!("{name} will change while this runs."))),
+            _ => {}
         }
         parts.push(widget::button::standard("Cancel").on_press(Message::Cancel).into());
         centered(parts)
     }
 
-    fn review(&self, records: &[(usize, Record)]) -> Element<'_, Message> {
-        let mut page: Vec<Element<'_, Message>> = Vec::new();
-        let title = if self.checking {
-            "Check finished"
-        } else {
-            "Your displays are calibrated"
-        };
-        page.push(widget::text::title2(title).into());
-        for (index, r) in records {
-            let name = self.working_on.get(*index).map_or("", |d| d.name.as_str());
-            let mut section = ui::section().title(name.to_string());
-            let look = |label: &'static str, white| {
-                widget::column::with_children(vec![
-                    widget::text::caption(label).into(),
-                    swatch(words::swatch(white, &r.target)),
-                    widget::text::caption(words::white_words(white, &r.target)).into(),
-                ])
-                .spacing(4)
-                .align_x(Alignment::Center)
-                .into()
-            };
-            let mut whites: Vec<Element<'_, Message>> = Vec::new();
-            if let Some(before) = r.before {
-                whites.push(look("Before", before));
-            }
-            whites.push(look(if self.checking { "Now" } else { "After" }, r.white));
-            section =
-                section.add(widget::container(widget::row::with_children(whites).spacing(32)).center_x(Length::Fill));
-            let accuracy = if r.accuracy.is_good() {
-                "Colors are accurate in apps that use the profile"
-            } else {
-                "Some colors are still visibly off"
-            };
-            section = section.add(widget::text::body(accuracy));
-            if !self.checking && !r.white_on_target() {
-                let why = if r.target.gamut == Gamut::Srgb {
-                    "The monitor's sRGB mode sets its own white, so it stays slightly off"
-                } else {
-                    "White is as close as this monitor gets"
-                };
-                section = section.add(widget::text::body(why));
-            }
-            let level = format!("{:.0} cd/m², aimed for {:.0}", r.white.y, r.target.luminance);
-            section = section.add(ui::item("Brightness", widget::text::body(level)));
-            page.push(section.into());
-        }
-        let buttons: Vec<Element<'_, Message>> = if self.checking {
-            vec![widget::button::suggested("Done").on_press(Message::Dismiss).into()]
-        } else {
+    fn results<'a>(&'a self, results: &'a Results) -> Element<'a, Message> {
+        let buttons: Vec<Element<'_, Message>> = if results.undecided {
             vec![
                 widget::button::standard("Undo")
                     .on_press(Message::Command(Command::Undo))
@@ -1075,15 +1072,150 @@ impl App {
                     .on_press(Message::Command(Command::Keep))
                     .into(),
             ]
+        } else {
+            vec![widget::button::suggested("Done").on_press(Message::Dismiss).into()]
         };
-        page.push(
-            widget::container(widget::row::with_children(buttons).spacing(8))
-                .align_x(Alignment::End)
-                .width(Length::Fill)
-                .into(),
-        );
+        let head = widget::row::with_children(vec![
+            widget::text::title3(results.title).width(Length::Fill).into(),
+            widget::row::with_children(buttons).spacing(8).into(),
+        ])
+        .align_y(Alignment::Center);
+        let mut page: Vec<Element<'_, Message>> = vec![head.into()];
+        if let [(_, a), (_, b)] = results.shown.as_slice()
+            && !a.matched_with.is_empty()
+        {
+            let side_by_side = ui::item::builder("Side by side").description(words::match_words(a, b));
+            page.push(ui::section().add(side_by_side.control(widget::Space::new())).into());
+        }
+        if let Some(ranges) = &results.ranges {
+            page.push(range_section(ranges, &results.shown));
+        }
+        let shown = results.shown.iter();
+        page.extend(shown.map(|(name, r)| self.result_section(name, r, results.undecided)));
         ui::view_column(page).spacing(theme::spacing().space_m).into()
     }
+
+    /// One display's white, brightness and checked colors.
+    fn result_section<'a>(&self, name: &'a str, r: &'a Record, undecided: bool) -> Element<'a, Message> {
+        let look = |label: &'static str, white| {
+            widget::column::with_children(vec![
+                widget::text::caption(label).into(),
+                swatch(words::swatch(white, &r.target)),
+                widget::text::caption(words::white_words(white, &r.target)).into(),
+            ])
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .into()
+        };
+        let mut whites: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(before) = r.before {
+            whites.push(look("White before", before));
+        }
+        let after = if r.kind == Kind::Check {
+            "White now"
+        } else {
+            "White after"
+        };
+        whites.push(look(after, r.white));
+        let mut section = ui::section()
+            .title(name)
+            .add(widget::container(widget::row::with_children(whites).spacing(32)).center_x(Length::Fill));
+        if undecided && !r.white_on_target() {
+            let why = if r.target.gamut == Gamut::Srgb {
+                "The monitor's sRGB mode sets its own white, so it stays slightly off"
+            } else {
+                "White is as close as this monitor gets"
+            };
+            section = section.add(widget::text::body(why));
+        }
+        let level = format!("{:.0} cd/m², aimed for {:.0}", r.white.y, r.target.luminance);
+        section = section.add(ui::item("Brightness", widget::text::body(level)));
+        let accuracy = if r.accuracy.is_good() {
+            "Colors are accurate in apps that use the profile"
+        } else {
+            "Some colors are still visibly off"
+        };
+        let mut colors: Vec<Element<'_, Message>> = vec![widget::text::body(accuracy).into()];
+        if !r.checked.is_empty() {
+            let chips = r.checked.iter().map(|c| {
+                let halves = [c.wanted, c.measured].map(|color| half_chip(words::chip(color, r.white_point())));
+                let mut chip: Vec<Element<'_, Message>> = vec![widget::row::with_children(Vec::from(halves)).into()];
+                if self.expert {
+                    chip.push(widget::text::caption(format!("{:.1}", c.delta_e)).into());
+                }
+                widget::column::with_children(chip).align_x(Alignment::Center).into()
+            });
+            colors.push(
+                widget::flex_row(chips.collect())
+                    .row_spacing(8)
+                    .column_spacing(8)
+                    .into(),
+            );
+            colors.push(
+                widget::text::caption(if self.expert {
+                    "Left half: color aimed for. Right half: color measured. Below: the difference (ΔE)."
+                } else {
+                    "Left half: color aimed for. Right half: color measured. They should look like one."
+                })
+                .into(),
+            );
+        }
+        section
+            .add(widget::column::with_children(colors).spacing(10).width(Length::Fill))
+            .into()
+    }
+}
+
+fn half_chip<'a>(rgb: [f32; 3]) -> Element<'a, Message> {
+    widget::container(widget::Space::new().width(34).height(36))
+        .class(theme::Container::custom(move |_| widget::container::Style {
+            background: Some(Color::from_rgb(rgb[0], rgb[1], rgb[2]).into()),
+            ..Default::default()
+        }))
+        .into()
+}
+
+/// The colors each display can show, against everything the eye sees.
+fn range_section<'a>(ranges: &Handle, shown: &'a [(String, Record)]) -> Element<'a, Message> {
+    let key = |line, title: &'a str, detail: String| -> Element<'a, Message> {
+        widget::row::with_children(vec![
+            widget::image(picture::legend(line)).width(28).height(14).into(),
+            widget::column::with_children(vec![
+                widget::text::body(title).into(),
+                widget::text::caption(detail).into(),
+            ])
+            .into(),
+        ])
+        .spacing(10)
+        .into()
+    };
+    let mut keys: Vec<Element<'_, Message>> = Vec::new();
+    for (i, (name, r)) in shown.iter().enumerate() {
+        if let Some(range) = picture::range_of(r) {
+            keys.push(key(picture::line(i), name, words::range_words(&range)));
+        }
+    }
+    keys.push(key(
+        picture::Line::Srgb,
+        "sRGB",
+        "What most pictures and sites are made for".into(),
+    ));
+    keys.push(
+        widget::text::caption("The lit part is what your screen can show. The rest is what the eye can see.").into(),
+    );
+    let picture = widget::image(ranges.clone())
+        .width(picture::WIDTH)
+        .height(picture::HEIGHT);
+    let row = widget::row::with_children(vec![
+        picture.into(),
+        widget::column::with_children(keys)
+            .spacing(14)
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(20)
+    .align_y(Alignment::Center);
+    ui::section().title("Color range").add(row).into()
 }
 
 /// One bar per control, full at twice the target, so on target is the middle.

@@ -159,11 +159,29 @@ One step per screen, large text, one main button.
    anywhere but the bottom edge. Meridian moves on when the readings follow the screen.
 3. **Adjusting brightness and color.** Automatic over DDC. Without DDC: live bars and one
    instruction at a time for the monitor's own controls.
-4. **Measuring.** Progress and time remaining, nothing else.
-5. **Done.** White before and after, in plain words. Buttons: Keep, Undo.
+4. **Measuring colors**, then **checking the result.**
+5. **Done.** The results page below. Buttons: Keep, Undo.
+
+One progress bar and one time estimate cover the whole run, every step and every display. The
+bar never moves back, and waiting for the user does not count as progress.
 
 With matching on, steps 2 to 4 repeat per display. The patch covers the display being
 measured, so a caption along its bottom edge repeats the step and the time left.
+
+With another display connected, the patch leaves the keyboard alone, so work can go on there.
+A click on the patch gives it the keyboard until the pointer leaves. A Flatpak's full-screen
+window cannot do this: the compositor decides its focus.
+
+### Results
+
+Shown after a calibration or a check, and from the Results button on a calibrated display.
+
+- **Side by side**, after matching: whether the whites look the same, and how close the
+  brightness is.
+- **Color range.** The colors each display can show are lit in a diagram of what the eye can
+  see, with sRGB as a dashed outline and coverage in words.
+- **Per display.** White before and after, brightness, and 16 checked colors as squares: the
+  color aimed for on the left half, the measured one on the right.
 
 ### Expert details
 

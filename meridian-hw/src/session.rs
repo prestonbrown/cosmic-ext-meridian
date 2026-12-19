@@ -19,7 +19,8 @@ use meridian_core::matching::{DisplayCapability, shared_target};
 
 use crate::argyll::{self, ProfileKind};
 use crate::patch::Scene;
-use crate::store::{Accuracy, Kind, Record};
+use crate::progress::{Later, Pace, Progress, Work};
+use crate::store::{Accuracy, Checked, Kind, Record};
 use crate::{recovery, store};
 
 /// The MCCS color preset for sRGB.
@@ -114,16 +115,23 @@ pub enum Step {
     Measure {
         done: usize,
         total: usize,
-        seconds_left: u64,
     },
     Profile,
-    Verify,
+    Verify {
+        done: usize,
+        total: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// `display` is an index into the plan.
-    Step { display: usize, step: Step },
+    Step {
+        display: usize,
+        step: Step,
+        /// Of the whole run.
+        progress: Progress,
+    },
     /// Everything is measured. Waiting for `Keep` or `Undo`.
     Review(Vec<(usize, Record)>),
 }
@@ -164,6 +172,19 @@ struct Session<'a> {
     current: usize,
     /// Each display's white when it was first measured.
     before: BTreeMap<usize, Xyz>,
+    /// Displays still to come after the current one.
+    queued: usize,
+    pace: Pace,
+}
+
+/// Seconds each stage takes with a Spyder 5. `Pace` corrects the readings as it learns.
+mod usual {
+    pub const START: f64 = 7.0;
+    pub const ADJUST: f64 = 55.0;
+    pub const PROFILE: f64 = 2.0;
+    pub const PATCH: f64 = 4.6;
+    /// Check patches are brighter, so they read faster.
+    pub const CHECK: f64 = 3.2;
 }
 
 /// Runs the plan. Unless it ends with `Kept`, every monitor setting is put back, whether it
@@ -187,6 +208,8 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
         ch,
         current: 0,
         before: BTreeMap::new(),
+        queued: 0,
+        pace: Pace::default(),
     };
     let result = session
         .displays(&work, &mut snapshots)
@@ -284,19 +307,36 @@ pub const CHECK_PATCHES: [[u8; 3]; 16] = [
 ];
 
 /// Compares measured patches, the first of them white, with the profile's predictions.
-fn accuracy(measured: &[Sample], predicted: &[Xyz]) -> Option<Accuracy> {
-    let scaled = |c: Xyz, by: f64| Xyz::new(c.x / by, c.y / by, c.z / by);
-    let white = measured.first()?.xyz;
-    let reference = scaled(white, white.y);
-    let errors: Vec<f64> = measured
-        .iter()
-        .zip(predicted)
-        .map(|(m, p)| delta_e2000(scaled(m.xyz, white.y).to_lab(reference), p.to_lab(reference)))
-        .collect();
-    Some(Accuracy {
-        average: errors.iter().sum::<f64>() / errors.len() as f64,
-        worst: errors.iter().copied().fold(0.0, f64::max),
-    })
+fn compare(measured: &[Sample], predicted: &[Xyz]) -> Vec<Checked> {
+    let Some(white) = measured.first().map(|m| m.xyz) else {
+        return Vec::new();
+    };
+    let relative = |c: Xyz| Xyz::new(c.x / white.y, c.y / white.y, c.z / white.y);
+    let reference = relative(white);
+    let pairs = measured.iter().zip(predicted);
+    pairs
+        .map(|(m, &wanted)| {
+            let measured = relative(m.xyz);
+            Checked {
+                wanted,
+                measured,
+                delta_e: delta_e2000(measured.to_lab(reference), wanted.to_lab(reference)),
+            }
+        })
+        .collect()
+}
+
+fn accuracy(checked: &[Checked]) -> Accuracy {
+    Accuracy {
+        average: checked.iter().map(|c| c.delta_e).sum::<f64>() / checked.len().max(1) as f64,
+        worst: checked.iter().map(|c| c.delta_e).fold(0.0, f64::max),
+    }
+}
+
+/// Full red, green and blue, where they were among the patches.
+fn primaries(samples: &[Sample]) -> Option<[Xyz; 3]> {
+    let of = |rgb| samples.iter().find(|s| s.rgb == rgb).map(|s| s.xyz);
+    Some([of([255, 0, 0])?, of([0, 255, 0])?, of([0, 0, 255])?])
 }
 
 impl Session<'_> {
@@ -307,13 +347,53 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn step(&self, step: Step) -> Result<()> {
+    /// Reports the step, with the progress of the whole run as it begins.
+    fn step(&mut self, step: Step) -> Result<Progress> {
         self.check_cancel()?;
+        let (work, later) = self.work(&step);
+        let progress = self.pace.next(Instant::now(), work, later);
         let display = self.current;
         self.ch
             .events
-            .send(Event::Step { display, step })
-            .context("the window closed")
+            .send(Event::Step {
+                display,
+                step,
+                progress,
+            })
+            .context("the window closed")?;
+        Ok(progress)
+    }
+
+    /// What a step takes, and everything after it: on this display, then on those queued.
+    fn work(&self, step: &Step) -> (Work, Later) {
+        let calibrating = self.plan.kind == Kind::Calibration;
+        let checks = CHECK_PATCHES.len() as f64 * usual::CHECK;
+        let patches = argyll::patch_count(self.plan.patches) as f64 * usual::PATCH;
+        let (adjust, profile, patches) = if calibrating {
+            (usual::ADJUST, usual::PROFILE, patches)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let rest = |done: usize, total: usize| total.saturating_sub(done + 1) as f64;
+        let (work, fixed, readings) = match *step {
+            Step::Starting => (Work::Fixed(usual::START), adjust + profile, patches + checks),
+            Step::Place => (Work::Waiting, adjust + profile, patches + checks),
+            Step::Adjust => (Work::Fixed(adjust), profile, patches + checks),
+            Step::Guide(_) => (Work::Waiting, profile, patches + checks),
+            Step::Measure { done, total } => (
+                Work::Readings(usual::PATCH),
+                profile,
+                rest(done, total) * usual::PATCH + checks,
+            ),
+            Step::Profile => (Work::Fixed(profile), 0.0, checks),
+            Step::Verify { done, total } => (Work::Readings(usual::CHECK), 0.0, rest(done, total) * usual::CHECK),
+        };
+        let queued = self.queued as f64;
+        let later = Later {
+            fixed: fixed + queued * (usual::START + adjust + profile),
+            readings: readings + queued * (patches + checks),
+        };
+        (work, later)
     }
 
     fn scene(&self, rgb: [u8; 3], title: &str, detail: &str) -> Scene {
@@ -333,6 +413,7 @@ impl Session<'_> {
         let mut finished: Vec<Finished> = Vec::new();
         while let Some(index) = queue.pop_front() {
             self.current = index;
+            self.queued = queue.len();
             self.step(Step::Starting)?;
             let display = &self.plan.displays[index];
             let target = shared_target(self.plan.target, &capabilities).target;
@@ -356,6 +437,7 @@ impl Session<'_> {
                 let shared = shared_target(self.plan.target, &capabilities).target;
                 if shared.luminance < target.luminance * 0.98 {
                     queue.extend(finished.drain(..).map(|f| f.index));
+                    self.queued = queue.len();
                     target = shared;
                 }
             }
@@ -401,12 +483,13 @@ impl Session<'_> {
         target: Target,
         snapshots: &mut Vec<(usize, Snapshot)>,
     ) -> Result<(Xyz, f64)> {
-        self.step(Step::Adjust)?;
-        let scene = self.scene(
+        let progress = self.step(Step::Adjust)?;
+        let mut scene = self.scene(
             [255; 3],
             "Adjusting brightness and color",
             "Esc stops and puts your settings back",
         );
+        scene.progress = Some(progress);
         station.screen.show(scene)?;
         let Some(control) = station.control.as_mut() else {
             return self.guide(station, meter, target);
@@ -495,23 +578,14 @@ impl Session<'_> {
         meter: &mut Box<dyn Meter>,
         patches: &[[u8; 3]],
         title: &str,
-        step: impl Fn(usize, u64) -> Step,
+        step: impl Fn(usize, usize) -> Step,
     ) -> Result<Vec<Sample>> {
-        let begun = Instant::now();
         let total = patches.len();
         let mut samples = Vec::with_capacity(total);
         for (done, &rgb) in patches.iter().enumerate() {
-            let left = (total - done) as f64;
-            // Until there is a pace to go by, assume a Spyder 5's average over a whole run.
-            let pace = if done < 3 {
-                4.6
-            } else {
-                begun.elapsed().as_secs_f64() / done as f64
-            };
-            let seconds_left = (left * pace).round() as u64;
-            self.step(step(done, seconds_left))?;
-            let mut scene = self.scene(rgb, title, &format!("{} left. Esc stops", left_words(seconds_left)));
-            scene.progress = Some(done as f32 / total as f32);
+            let progress = self.step(step(done, total))?;
+            let mut scene = self.scene(rgb, title, "Esc stops");
+            scene.progress = Some(progress);
             station.screen.show(scene)?;
             let xyz = meter.read()?;
             samples.push(Sample { rgb, xyz });
@@ -535,12 +609,9 @@ impl Session<'_> {
         fs::create_dir_all(&dir)?;
         let patches = argyll::patches(&dir, self.plan.patches, &self.ch.cancel)?;
         let total = patches.len();
-        let samples = self.measure(station, meter, &patches, "Measuring", |done, seconds_left| {
-            Step::Measure {
-                done,
-                total,
-                seconds_left,
-            }
+        let samples = self.measure(station, meter, &patches, "Measuring", |done, total| Step::Measure {
+            done,
+            total,
         })?;
 
         self.step(Step::Profile)?;
@@ -556,7 +627,7 @@ impl Session<'_> {
             .dirs
             .profiles
             .join(format!("meridian-{}-{taken_at}.icc", display.key));
-        let (_, accuracy) = self.verify(station, meter, &profile)?;
+        let (_, checked) = self.verify(station, meter, &profile)?;
 
         let (brightness, gains) = settings(station);
         let others = self.plan.displays.iter().filter(|d| d.key != display.key);
@@ -568,7 +639,9 @@ impl Session<'_> {
             white,
             before: self.before.get(&index).copied(),
             delta_uv: white.chromaticity().delta_uv(target.white),
-            accuracy,
+            accuracy: accuracy(&checked),
+            checked,
+            primaries: primaries(&samples),
             brightness,
             gains,
             profile: installed,
@@ -583,11 +656,18 @@ impl Session<'_> {
         Ok(Finished { index, record, profile })
     }
 
-    fn verify(&mut self, station: &mut Station, meter: &mut Box<dyn Meter>, profile: &Path) -> Result<(Xyz, Accuracy)> {
+    fn verify(
+        &mut self,
+        station: &mut Station,
+        meter: &mut Box<dyn Meter>,
+        profile: &Path,
+    ) -> Result<(Xyz, Vec<Checked>)> {
         let predicted = argyll::predict(profile, &CHECK_PATCHES)?;
-        let measured = self.measure(station, meter, &CHECK_PATCHES, "Checking", |_, _| Step::Verify)?;
-        let found = accuracy(&measured, &predicted).context("nothing was measured")?;
-        Ok((measured[0].xyz, found))
+        let measured = self.measure(station, meter, &CHECK_PATCHES, "Checking", |done, total| Step::Verify {
+            done,
+            total,
+        })?;
+        Ok((measured[0].xyz, compare(&measured, &predicted)))
     }
 
     /// Measures the display against the profile and target of its last calibration.
@@ -597,7 +677,7 @@ impl Session<'_> {
             .into_iter()
             .rfind(|r| r.kind == Kind::Calibration)
             .context("this display has not been calibrated yet")?;
-        let (white, accuracy) = self.verify(station, meter, &last.profile)?;
+        let (white, checked) = self.verify(station, meter, &last.profile)?;
         let (brightness, gains) = settings(station);
         let record = Record {
             taken_at: now(),
@@ -605,7 +685,8 @@ impl Session<'_> {
             white,
             before: None,
             delta_uv: white.chromaticity().delta_uv(last.target.white),
-            accuracy,
+            accuracy: accuracy(&checked),
+            checked,
             brightness,
             gains,
             meter_type: display.meter_type.clone(),
@@ -693,14 +774,6 @@ fn settings(station: &mut Station) -> (Option<u16>, Option<[u16; 3]>) {
     }
 }
 
-/// "About 4 minutes", "Less than a minute".
-pub fn left_words(seconds: u64) -> String {
-    match seconds.div_ceil(60) {
-        0 | 1 => "Less than a minute".into(),
-        m => format!("About {m} minutes"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,6 +857,8 @@ mod tests {
             assert_eq!(h.len(), 1);
             assert!(h[0].accuracy.is_good(), "{:?}", h[0].accuracy);
             assert!(h[0].profile.exists());
+            assert_eq!(h[0].checked.len(), CHECK_PATCHES.len());
+            assert!(h[0].primaries.is_some(), "no full red, green and blue were measured");
             assert_eq!(recovery::load(&run.dirs.recovery, &d).unwrap(), None);
         }
     }
@@ -800,6 +875,20 @@ mod tests {
         let p = plan(&rig, Goal::Vivid, dirs("dim"));
         let run = play(rig, p, Command::Keep, None);
         run.result.as_ref().unwrap();
+        // The first display goes around again, and the bar still never moves back.
+        let reports: Vec<Progress> = run
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Step { progress, .. } => Some(*progress),
+                Event::Review(_) => None,
+            })
+            .collect();
+        let shown: Vec<f32> = reports.iter().map(|p| p.fraction(p.begun())).collect();
+        assert!(shown.is_sorted(), "{shown:?}");
+        let last = reports.last().unwrap();
+        let end = last.fraction(last.begun() + Duration::from_secs(60));
+        assert!(end > 0.999, "ends at {end}");
         let [a, b] = [0, 1].map(|i| run.rig.panel(i).with(|m| m.white().y));
         assert!(b < 100.0, "the simulated display is not dim: {b}");
         assert!((a - b).abs() < b * 0.04, "{a} and {b} do not match");

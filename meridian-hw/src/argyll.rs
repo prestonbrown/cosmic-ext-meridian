@@ -52,12 +52,17 @@ fn run(mut command: Command, work: &Path, cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-/// `count` patches spread over the display's colors, at least 60.
+/// The patches measured when `asked` are asked for. Fewer than 60 describe a display poorly.
+pub fn patch_count(asked: usize) -> usize {
+    asked.max(60)
+}
+
+/// `patch_count(count)` patches spread over the display's colors.
 pub fn patches(work: &Path, count: usize, cancel: &AtomicBool) -> Result<Vec<[u8; 3]>> {
     let mut c = Command::new("targen");
     // 2 white, 2 black, 10 steps of each channel and 13 of gray; the rest fill the space.
     c.args(["-d3", "-G", "-e2", "-B2", "-s10", "-g13", "-f"])
-        .arg(count.max(60).to_string())
+        .arg(patch_count(count).to_string())
         .arg(work.join("patches"));
     run(c, work, cancel)?;
     let text = fs::read_to_string(work.join("patches.ti1"))?;

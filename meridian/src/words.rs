@@ -1,6 +1,7 @@
 //! Measurements in plain words.
 
 use meridian_core::color::{Chromaticity, Xyz};
+use meridian_core::gamut::{self, Triangle};
 use meridian_core::goal::{Goal, Target};
 use meridian_hw::session::balance;
 use meridian_hw::store::{Kind, Record};
@@ -87,6 +88,43 @@ pub fn swatch(white: Xyz, target: &Target) -> [f32; 3] {
     rgb.map(|c| (c / top).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32)
 }
 
+/// How a display's colors compare with sRGB, which most pictures and sites are made for.
+pub fn range_words(shown: &Triangle) -> String {
+    let srgb = gamut::triangle(gamut::SRGB);
+    // Rounded down, so only full coverage is called that.
+    let covers = (gamut::coverage(shown, &srgb) * 100.0 + 0.5).floor() as u32;
+    let wider = (gamut::area(shown) / gamut::area(&srgb) - 1.0) * 100.0;
+    if wider >= 5.0 {
+        format!("{covers}% of sRGB, and {wider:.0}% wider")
+    } else {
+        format!("{covers}% of sRGB")
+    }
+}
+
+/// How two calibrated displays compare to the eye.
+pub fn match_words(a: &Record, b: &Record) -> String {
+    let apart = a.white_point().delta_uv(b.white_point());
+    let whites = match apart {
+        ..=0.002 => "White looks the same",
+        ..=0.004 => "White looks nearly the same",
+        _ => "White still looks different",
+    };
+    let (low, high) = (a.white.y.min(b.white.y), a.white.y.max(b.white.y));
+    format!("{whites}. Brightness is within {:.0}%.", (high / low - 1.0) * 100.0)
+}
+
+/// Screen color for a checked color, seen against the display's own white.
+pub fn chip(color: Xyz, white: Chromaticity) -> [f32; 3] {
+    let own = Target {
+        white,
+        luminance: 1.0,
+        ..Goal::Accurate.target()
+    };
+    balance(color, own)
+        .rgb
+        .map(|c| (c * color.y).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32)
+}
+
 pub fn chromaticity(c: Chromaticity) -> String {
     format!("x {:.4}, y {:.4}", c.x, c.y)
 }
@@ -111,6 +149,8 @@ mod tests {
                 average: 0.6,
                 worst: 1.8,
             },
+            checked: vec![],
+            primaries: None,
             brightness: None,
             gains: None,
             profile: "p.icc".into(),
@@ -151,6 +191,40 @@ mod tests {
         assert_eq!(white_words(after, &target), "Neutral white");
         let [r, g, b] = swatch(before, &target);
         assert!(g > r && g > b);
+    }
+
+    #[test]
+    fn two_displays_are_compared_with_each_other_not_the_target() {
+        let a = record(0, Kind::Calibration);
+        let mut b = a.clone();
+        b.white = D65.at_luminance(114.0);
+        assert_eq!(match_words(&a, &b), "White looks the same. Brightness is within 5%.");
+        b.white = Chromaticity { x: 0.3110, y: 0.3418 }.at_luminance(120.0);
+        assert!(match_words(&a, &b).starts_with("White still looks different"));
+    }
+
+    #[test]
+    fn color_range_is_told_against_srgb() {
+        let srgb = gamut::triangle(gamut::SRGB);
+        assert_eq!(range_words(&srgb), "100% of sRGB");
+        let p3 = [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)].map(|(x, y)| Chromaticity { x, y });
+        let words = range_words(&gamut::triangle(p3));
+        assert!(
+            words.starts_with("100% of sRGB, and ") && words.ends_with("% wider"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn a_chip_of_the_display_white_is_white_and_gray_is_neutral() {
+        let green = Chromaticity { x: 0.3110, y: 0.3418 };
+        assert!(
+            chip(green.at_luminance(1.0), green)
+                .iter()
+                .all(|c| (c - 1.0).abs() < 0.001)
+        );
+        let [r, g, b] = chip(green.at_luminance(0.2), green);
+        assert!((r - g).abs() < 0.001 && (g - b).abs() < 0.001 && (0.4..0.6).contains(&g));
     }
 
     #[test]

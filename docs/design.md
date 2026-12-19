@@ -57,7 +57,7 @@ not an option; phase 2 is a patched compositor we carry ourselves.
 - Promising desktop-wide correction that the compositor is not applying. The UI says what
   is and is not in effect.
 
-## What was verified on real hardware (2026-12-18, thelio)
+## What was verified on real hardware (2026-12-18 and 2026-12-19, thelio)
 
 - Argyll 3.3.0 (`apt install argyll`) sees the Spyder 5 at `/dev/bus/usb/...` without root:
   the device node carries a logged-in-user ACL (`crw-rw----+ root colord`).
@@ -79,11 +79,17 @@ not an option; phase 2 is a patched compositor we carry ourselves.
   visibly green. Fixing that is the core job.
 - `spotread` takes about 5 seconds to start, so the app keeps one session open. With
   `ARGYLL_NOT_INTERACTIVE` set it runs over plain pipes, acting on a key at each newline.
-- A full Vivid run on the U4025QW with the Spyder 5 took 9 min 41 s
-  with 90 patches: white 0.0016 u'v' from D65 at 158 cd/m², ΔE2000 0.21 average, 0.50 worst.
-- The U4025QW's sRGB preset has a fixed white 0.0080 u'v' from D65, on the green side.
-- Both runs had the Spyder hanging slightly off the glass. The numbers are provisional until
-  they are measured again with it flush.
+- Full runs on the U4025QW with the Spyder 5 taped flush (2026-12-19), 90 patches each:
+
+  | Goal | Time | Brightness | White from D65 (u'v') | ΔE2000 average | worst |
+  |---|---|---|---|---|---|
+  | Vivid | 9 min 21 s | 155.7 cd/m² | 0.0007 | 0.33 | 0.64 |
+  | Accurate (sRGB preset) | 9 min 8 s | 119.8 cd/m² | 0.0087 | 0.53 | 1.73 |
+
+- The U4025QW's sRGB preset has a fixed white on the green side of D65. Meridian cannot
+  correct it, because the preset ignores gains.
+- Snapshot, adjustment and confirmed restore work on the U4025QW: all settings read back
+  as they were after every run.
 - `dispread -dweb` crashes in the Ubuntu build of Argyll 3.3.0.
 - cosmic-comp offers the layer shell only to apps outside a sandbox.
 - A Spyder 5 reading in complete darkness takes about 20 seconds and returns zero.

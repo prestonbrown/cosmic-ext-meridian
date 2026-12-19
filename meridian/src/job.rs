@@ -11,7 +11,7 @@ use meridian_hw::fake::FakeRig;
 use meridian_hw::hardware::HardwareRig;
 use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, put_back, run};
 use meridian_hw::store::{self, Kind};
-use meridian_hw::{monitor, recovery};
+use meridian_hw::{monitor, patch, recovery};
 
 /// A running session. Dropping it cancels, and returns once every monitor is put back.
 pub struct Job {
@@ -109,9 +109,25 @@ fn restore_kept(fake: &FakeRig, dirs: &Dirs) {
 
 pub fn find_displays(demo: bool) -> Vec<DisplayPlan> {
     if demo {
-        return FakeRig::two_displays().displays();
+        #[allow(unused_mut)]
+        let mut found = FakeRig::two_displays().displays();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MERIDIAN_DEMO_STACKED").is_some()
+            && let [lower, upper] = found.as_mut_slice()
+            && let (Some(lower), Some(upper)) = (&mut lower.desk, &mut upper.desk)
+        {
+            (lower.at, upper.at) = ((0, 1440), (354, 0));
+        }
+        return found;
     }
-    monitor::displays().iter().map(DisplayPlan::from).collect()
+    let desk = patch::desk();
+    let mut found: Vec<DisplayPlan> = monitor::displays().iter().map(DisplayPlan::from).collect();
+    for d in &mut found {
+        d.desk = desk.iter().find(|(name, _)| *name == d.connector).map(|(_, at)| *at);
+    }
+    // From left to right, as they stand.
+    found.sort_by_key(|d| d.desk.map(|at| at.at));
+    found
 }
 
 /// Displays an earlier run left changed, because it or the computer stopped partway.

@@ -18,7 +18,7 @@ use meridian_core::goal::{Gamut, Goal, Target};
 use meridian_core::matching::{DisplayCapability, shared_target};
 
 use crate::argyll::{self, ProfileKind};
-use crate::patch::Scene;
+use crate::patch::{Desk, Scene};
 use crate::progress::{Later, Pace, Progress, Work};
 use crate::store::{Accuracy, Checked, Kind, Record};
 use crate::{recovery, store};
@@ -58,8 +58,22 @@ pub struct DisplayPlan {
     pub connector: String,
     /// Connectors of the other displays with the same identity.
     pub twins: Vec<String>,
+    pub desk: Option<Desk>,
     /// spotread's display type letter.
     pub meter_type: String,
+}
+
+impl DisplayPlan {
+    /// "40-inch DELL U4025QW".
+    pub fn sized_name(&self) -> String {
+        match self.desk {
+            Some(Desk { size: (w, h), .. }) => {
+                let inches = f64::from(w).hypot(f64::from(h)) / 25.4;
+                format!("{inches:.0}-inch {}", self.name)
+            }
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,19 +121,25 @@ pub struct Balance {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// The user is to put the meter on the display. Nothing is covered or measured until
+    /// `Continue`. `missed` means the last try did not find the meter there.
+    Place {
+        missed: bool,
+    },
     Starting,
-    Place,
     Adjust,
     /// The user turns the monitor's own controls; `Continue` ends it.
     Guide(Balance),
     Measure {
         done: usize,
         total: usize,
+        patch: [u8; 3],
     },
     Profile,
     Verify {
         done: usize,
         total: usize,
+        patch: [u8; 3],
     },
 }
 
@@ -179,7 +199,8 @@ struct Session<'a> {
 
 /// Seconds each stage takes with a Spyder 5. `Pace` corrects the readings as it learns.
 mod usual {
-    pub const START: f64 = 7.0;
+    /// Starting the meter, and finding it on the display.
+    pub const START: f64 = 15.0;
     pub const ADJUST: f64 = 55.0;
     pub const PROFILE: f64 = 2.0;
     pub const PATCH: f64 = 4.6;
@@ -339,6 +360,38 @@ fn primaries(samples: &[Sample]) -> Option<[Xyz; 3]> {
     Some([of([255, 0, 0])?, of([0, 255, 0])?, of([0, 0, 255])?])
 }
 
+/// What a step takes, and everything after it: on this display, then on those queued.
+fn work(plan: &Plan, step: &Step, queued: usize) -> (Work, Later) {
+    let calibrating = plan.kind == Kind::Calibration;
+    let checks = CHECK_PATCHES.len() as f64 * usual::CHECK;
+    let patches = argyll::patch_count(plan.patches) as f64 * usual::PATCH;
+    let (adjust, profile, patches) = if calibrating {
+        (usual::ADJUST, usual::PROFILE, patches)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let rest = |done: usize, total: usize| total.saturating_sub(done + 1) as f64;
+    let (work, fixed, readings) = match *step {
+        Step::Place { .. } => (Work::Waiting, usual::START + adjust + profile, patches + checks),
+        Step::Starting => (Work::Fixed(usual::START), adjust + profile, patches + checks),
+        Step::Adjust => (Work::Fixed(adjust), profile, patches + checks),
+        Step::Guide(_) => (Work::Waiting, profile, patches + checks),
+        Step::Measure { done, total, .. } => (
+            Work::Readings(usual::PATCH),
+            profile,
+            rest(done, total) * usual::PATCH + checks,
+        ),
+        Step::Profile => (Work::Fixed(profile), 0.0, checks),
+        Step::Verify { done, total, .. } => (Work::Readings(usual::CHECK), 0.0, rest(done, total) * usual::CHECK),
+    };
+    let queued = queued as f64;
+    let later = Later {
+        fixed: fixed + queued * (usual::START + adjust + profile),
+        readings: readings + queued * (patches + checks),
+    };
+    (work, later)
+}
+
 impl Session<'_> {
     fn check_cancel(&self) -> Result<()> {
         if self.ch.cancel.load(Ordering::Relaxed) {
@@ -350,7 +403,7 @@ impl Session<'_> {
     /// Reports the step, with the progress of the whole run as it begins.
     fn step(&mut self, step: Step) -> Result<Progress> {
         self.check_cancel()?;
-        let (work, later) = self.work(&step);
+        let (work, later) = work(self.plan, &step, self.queued);
         let progress = self.pace.next(Instant::now(), work, later);
         let display = self.current;
         self.ch
@@ -362,38 +415,6 @@ impl Session<'_> {
             })
             .context("the window closed")?;
         Ok(progress)
-    }
-
-    /// What a step takes, and everything after it: on this display, then on those queued.
-    fn work(&self, step: &Step) -> (Work, Later) {
-        let calibrating = self.plan.kind == Kind::Calibration;
-        let checks = CHECK_PATCHES.len() as f64 * usual::CHECK;
-        let patches = argyll::patch_count(self.plan.patches) as f64 * usual::PATCH;
-        let (adjust, profile, patches) = if calibrating {
-            (usual::ADJUST, usual::PROFILE, patches)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let rest = |done: usize, total: usize| total.saturating_sub(done + 1) as f64;
-        let (work, fixed, readings) = match *step {
-            Step::Starting => (Work::Fixed(usual::START), adjust + profile, patches + checks),
-            Step::Place => (Work::Waiting, adjust + profile, patches + checks),
-            Step::Adjust => (Work::Fixed(adjust), profile, patches + checks),
-            Step::Guide(_) => (Work::Waiting, profile, patches + checks),
-            Step::Measure { done, total } => (
-                Work::Readings(usual::PATCH),
-                profile,
-                rest(done, total) * usual::PATCH + checks,
-            ),
-            Step::Profile => (Work::Fixed(profile), 0.0, checks),
-            Step::Verify { done, total } => (Work::Readings(usual::CHECK), 0.0, rest(done, total) * usual::CHECK),
-        };
-        let queued = self.queued as f64;
-        let later = Later {
-            fixed: fixed + queued * (usual::START + adjust + profile),
-            readings: readings + queued * (patches + checks),
-        };
-        (work, later)
     }
 
     fn scene(&self, rgb: [u8; 3], title: &str, detail: &str) -> Scene {
@@ -414,12 +435,9 @@ impl Session<'_> {
         while let Some(index) = queue.pop_front() {
             self.current = index;
             self.queued = queue.len();
-            self.step(Step::Starting)?;
             let display = &self.plan.displays[index];
             let target = shared_target(self.plan.target, &capabilities).target;
-            let mut meter = self.rig.meter(display)?;
-            let mut station = self.rig.open(display)?;
-            let white = self.place(&mut station, &mut meter)?;
+            let (mut station, mut meter, white) = self.place(display)?;
             self.before.entry(index).or_insert(white);
             if self.plan.kind == Kind::Check {
                 finished.push(self.check(index, &mut station, &mut meter)?);
@@ -447,17 +465,40 @@ impl Session<'_> {
         Ok(finished)
     }
 
-    /// Waits until the meter follows what this display shows. Returns its white.
-    fn place(&mut self, station: &mut Station, meter: &mut Box<dyn Meter>) -> Result<Xyz> {
-        self.step(Step::Place)?;
-        let scene = |level: u8| {
-            self.scene(
-                [level; 3],
-                "Hang the meter flat against this screen, above this line",
-                "Esc stops",
-            )
-        };
+    /// Asks for the meter to be put on the display, and covers the display only once the user
+    /// says it is there. Asks again when the readings do not follow the screen.
+    fn place(&mut self, display: &DisplayPlan) -> Result<(Station, Box<dyn Meter>, Xyz)> {
+        let mut missed = false;
         loop {
+            self.wait_for_continue(Step::Place { missed })?;
+            self.step(Step::Starting)?;
+            let mut meter = self.rig.meter(display)?;
+            let mut station = self.rig.open(display)?;
+            if let Some(white) = self.find_meter(&mut station, &mut meter)? {
+                return Ok((station, meter, white));
+            }
+            missed = true;
+        }
+    }
+
+    fn wait_for_continue(&mut self, step: Step) -> Result<()> {
+        // A press from before the question is not an answer to it.
+        while self.ch.commands.try_recv().is_ok() {}
+        self.step(step)?;
+        loop {
+            match self.ch.commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(Command::Continue) => return Ok(()),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("the window closed"),
+            }
+            self.check_cancel()?;
+        }
+    }
+
+    /// The display's white, if the readings follow what it shows.
+    fn find_meter(&mut self, station: &mut Station, meter: &mut Box<dyn Meter>) -> Result<Option<Xyz>> {
+        let scene = |level: u8| self.scene([level; 3], "Looking for the meter", "Esc stops");
+        for _ in 0..2 {
             self.check_cancel()?;
             station.screen.show(scene(255))?;
             let first = meter.read()?.y;
@@ -469,9 +510,10 @@ impl Session<'_> {
             station.screen.show(scene(255))?;
             let again = meter.read()?;
             if gray < again.y * 0.6 && (first - again.y).abs() < again.y * 0.03 {
-                return Ok(again);
+                return Ok(Some(again));
             }
         }
+        Ok(None)
     }
 
     /// Brings the display to the target. Returns its white and the most it can reach.
@@ -578,12 +620,12 @@ impl Session<'_> {
         meter: &mut Box<dyn Meter>,
         patches: &[[u8; 3]],
         title: &str,
-        step: impl Fn(usize, usize) -> Step,
+        step: impl Fn(usize, usize, [u8; 3]) -> Step,
     ) -> Result<Vec<Sample>> {
         let total = patches.len();
         let mut samples = Vec::with_capacity(total);
         for (done, &rgb) in patches.iter().enumerate() {
-            let progress = self.step(step(done, total))?;
+            let progress = self.step(step(done, total, rgb))?;
             let mut scene = self.scene(rgb, title, "Esc stops");
             scene.progress = Some(progress);
             station.screen.show(scene)?;
@@ -609,9 +651,8 @@ impl Session<'_> {
         fs::create_dir_all(&dir)?;
         let patches = argyll::patches(&dir, self.plan.patches, &self.ch.cancel)?;
         let total = patches.len();
-        let samples = self.measure(station, meter, &patches, "Measuring", |done, total| Step::Measure {
-            done,
-            total,
+        let samples = self.measure(station, meter, &patches, "Measuring", |done, total, patch| {
+            Step::Measure { done, total, patch }
         })?;
 
         self.step(Step::Profile)?;
@@ -663,9 +704,8 @@ impl Session<'_> {
         profile: &Path,
     ) -> Result<(Xyz, Vec<Checked>)> {
         let predicted = argyll::predict(profile, &CHECK_PATCHES)?;
-        let measured = self.measure(station, meter, &CHECK_PATCHES, "Checking", |done, total| Step::Verify {
-            done,
-            total,
+        let measured = self.measure(station, meter, &CHECK_PATCHES, "Checking", |done, total, patch| {
+            Step::Verify { done, total, patch }
         })?;
         Ok((measured[0].xyz, compare(&measured, &predicted)))
     }
@@ -687,6 +727,8 @@ impl Session<'_> {
             delta_uv: white.chromaticity().delta_uv(last.target.white),
             accuracy: accuracy(&checked),
             checked,
+            // A check does not measure them, and they may have drifted.
+            primaries: None,
             brightness,
             gains,
             meter_type: display.meter_type.clone(),
@@ -779,6 +821,7 @@ mod tests {
     use super::*;
     use crate::fake::FakeRig;
     use std::sync::mpsc::channel;
+    use std::thread::JoinHandle;
 
     struct Run {
         result: Result<Ending>,
@@ -814,11 +857,42 @@ mod tests {
         }
     }
 
+    /// A user at the window: puts the meter in place whenever asked, presses Continue at the
+    /// `after`th guide reading and gives `answer` at the review. Returns what was shown.
+    fn user(inbox: Receiver<Event>, answers: Sender<Command>, after: usize, answer: Command) -> JoinHandle<Vec<Event>> {
+        std::thread::spawn(move || {
+            let (mut seen, mut guides) = (Vec::new(), 0);
+            for event in inbox {
+                match &event {
+                    Event::Step {
+                        step: Step::Place { .. },
+                        ..
+                    } => {
+                        // A double click, whose second press must not count for anything else.
+                        let _ = answers.send(Command::Continue);
+                        let _ = answers.send(Command::Continue);
+                    }
+                    Event::Step {
+                        step: Step::Guide(_), ..
+                    } => {
+                        guides += 1;
+                        if guides == after {
+                            let _ = answers.send(Command::Continue);
+                        }
+                    }
+                    Event::Review(_) => drop(answers.send(answer)),
+                    Event::Step { .. } => {}
+                }
+                seen.push(event);
+            }
+            seen
+        })
+    }
+
     /// Runs a plan, answering the review with `answer`.
     fn play(mut rig: FakeRig, plan: Plan, answer: Command, cancel_at: Option<usize>) -> Run {
         let (events, inbox) = channel();
         let (answers, commands) = channel();
-        answers.send(answer).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         rig.cancel_after_scenes(cancel_at, cancel.clone());
         let ch = Channels {
@@ -826,11 +900,12 @@ mod tests {
             commands,
             cancel,
         };
+        let user = user(inbox, answers, usize::MAX, answer);
         let result = run(&plan, &mut rig, &ch);
         drop(ch);
         Run {
             result,
-            events: inbox.iter().collect(),
+            events: user.join().unwrap(),
             dirs: plan.dirs,
             rig,
         }
@@ -838,6 +913,91 @@ mod tests {
 
     fn installed(dirs: &Dirs) -> usize {
         fs::read_dir(&dirs.profiles).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn nothing_is_covered_until_the_user_says_the_meter_is_in_place() {
+        let mut rig = FakeRig::two_displays();
+        let p = plan(&rig, Goal::Vivid, dirs("place"));
+        let (events, inbox) = channel();
+        let (answers, commands) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ch = Channels {
+            events,
+            commands,
+            cancel: cancel.clone(),
+        };
+        // Anything but Continue is not a yes, and neither is a press from before the question.
+        answers.send(Command::Continue).unwrap();
+        let user = std::thread::spawn(move || {
+            let first = inbox.recv().unwrap();
+            answers.send(Command::Keep).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            cancel.store(true, Ordering::Relaxed);
+            (first, inbox.iter().count())
+        });
+        assert_eq!(run(&p, &mut rig, &ch).unwrap(), Ending::Canceled);
+        drop(ch);
+        let (first, more) = user.join().unwrap();
+        assert!(
+            matches!(
+                first,
+                Event::Step {
+                    display: 0,
+                    step: Step::Place { missed: false },
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert_eq!((more, rig.times_covered()), (0, 0));
+        let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
+    }
+
+    #[test]
+    fn a_meter_that_is_somewhere_else_is_asked_for_again() {
+        let rig = FakeRig::two_displays();
+        rig.misplace_meter_for(2);
+        let mut p = plan(&rig, Goal::Vivid, dirs("missed"));
+        p.displays.truncate(1);
+        let run = play(rig, p, Command::Undo, None);
+        assert_eq!(*run.result.as_ref().unwrap(), Ending::Undone);
+        let places = run.events.iter().filter_map(|e| match e {
+            Event::Step {
+                step: Step::Place { missed },
+                ..
+            } => Some(*missed),
+            _ => None,
+        });
+        assert_eq!(places.collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn the_estimate_counts_the_work_there_really_is() {
+        let rig = FakeRig::two_displays();
+        let mut p = plan(&rig, Goal::Vivid, dirs("estimate"));
+        p.patches = 100;
+        let place = Step::Place { missed: false };
+        // 15 s start, 55 s adjust, 2 s profile; 100 patches of 4.6 s and 16 checks of 3.2 s.
+        let near = |got: Later, fixed: f64, readings: f64| {
+            assert!(
+                (got.fixed - fixed).abs() < 1e-9 && (got.readings - readings).abs() < 1e-9,
+                "{got:?}"
+            );
+        };
+        let (now, later) = work(&p, &place, 0);
+        assert_eq!(now, Work::Waiting);
+        near(later, 72.0, 511.2);
+        near(work(&p, &place, 2).1, 216.0, 1533.6);
+        let halfway = Step::Measure {
+            done: 49,
+            total: 100,
+            patch: [0; 3],
+        };
+        assert_eq!(work(&p, &halfway, 0).0, Work::Readings(4.6));
+        near(work(&p, &halfway, 1).1, 74.0, 50.0 * 4.6 + 51.2 + 511.2);
+        p.kind = Kind::Check;
+        near(work(&p, &place, 0).1, 15.0, 51.2);
     }
 
     #[test]
@@ -886,6 +1046,16 @@ mod tests {
             .collect();
         let shown: Vec<f32> = reports.iter().map(|p| p.fraction(p.begun())).collect();
         assert!(shown.is_sorted(), "{shown:?}");
+        // Twice on the first display, once on the second, each asked for.
+        let asked = run.events.iter().filter_map(|e| match e {
+            Event::Step {
+                display,
+                step: Step::Place { missed: false },
+                ..
+            } => Some(*display),
+            _ => None,
+        });
+        assert_eq!(asked.collect::<Vec<_>>(), [0, 1, 0]);
         let last = reports.last().unwrap();
         let end = last.fraction(last.begun() + Duration::from_secs(60));
         assert!(end > 0.999, "ends at {end}");
@@ -967,7 +1137,7 @@ mod tests {
         let mut p = plan(&rig, Goal::Vivid, dirs("guide"));
         p.displays.truncate(1);
         // A press left over from before must not count.
-        let (result, guides) = guided(&p, &mut rig, &[Command::Continue], 3, Command::Keep);
+        let (result, guides) = guided(&p, &mut rig, 3, Command::Keep);
         result.unwrap();
         assert!(guides.len() >= 3, "ended after {} readings", guides.len());
         // The simulated panel starts too green and too bright.
@@ -977,48 +1147,28 @@ mod tests {
         let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
     }
 
-    /// Runs a plan with `early` already sent, pressing Continue at the `after`th guide reading
-    /// and giving `answer` at the review.
-    fn guided(
-        p: &Plan,
-        rig: &mut FakeRig,
-        early: &[Command],
-        after: usize,
-        answer: Command,
-    ) -> (Result<Ending>, Vec<Balance>) {
+    /// Runs a plan, pressing Continue at the `after`th guide reading and giving `answer` at the
+    /// review. Returns every guide reading shown.
+    fn guided(p: &Plan, rig: &mut FakeRig, after: usize, answer: Command) -> (Result<Ending>, Vec<Balance>) {
         let (events, inbox) = channel();
         let (answers, commands) = channel();
-        for c in early {
-            answers.send(*c).unwrap();
-        }
         let ch = Channels {
             events,
             commands,
             cancel: Arc::default(),
         };
-        let user = std::thread::spawn(move || {
-            let mut guides = Vec::new();
-            for event in inbox {
-                match event {
-                    Event::Step {
-                        step: Step::Guide(b), ..
-                    } => {
-                        guides.push(b);
-                        if guides.len() == after {
-                            let _ = answers.send(Command::Continue);
-                        }
-                    }
-                    Event::Review(_) => drop(answers.send(answer)),
-                    Event::Step { .. } => {}
-                }
-            }
-            guides
-        });
+        let user = user(inbox, answers, after, answer);
         // Long enough for the press to arrive before the next reading.
         rig.reading_time = Duration::from_millis(5);
         let result = run(p, rig, &ch);
         drop(ch);
-        (result, user.join().unwrap())
+        let guides = user.join().unwrap().into_iter().filter_map(|e| match e {
+            Event::Step {
+                step: Step::Guide(b), ..
+            } => Some(b),
+            _ => None,
+        });
+        (result, guides.collect())
     }
 
     #[test]
@@ -1028,7 +1178,7 @@ mod tests {
         rig.confirm_on_screen();
         let mut p = plan(&rig, Goal::Vivid, dirs("enter"));
         p.displays.truncate(1);
-        let (result, guides) = guided(&p, &mut rig, &[], usize::MAX, Command::Keep);
+        let (result, guides) = guided(&p, &mut rig, usize::MAX, Command::Keep);
         result.unwrap();
         assert_eq!(guides.len(), 1);
         let _ = fs::remove_dir_all(p.dirs.data.parent().unwrap());
@@ -1093,7 +1243,7 @@ mod tests {
         rig.confirm_on_screen();
         let before = [0, 1].map(|i| rig.panel(i).with(|m| m.state()));
         let p = plan(&rig, Goal::Vivid, dirs("handagain"));
-        let (result, guides) = guided(&p, &mut rig, &[], usize::MAX, Command::Undo);
+        let (result, guides) = guided(&p, &mut rig, usize::MAX, Command::Undo);
         assert_eq!(result.unwrap(), Ending::Undone);
         assert_eq!(guides.len(), 2);
         assert_eq!([0, 1].map(|i| rig.panel(i).with(|m| m.state())), before);

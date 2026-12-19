@@ -139,7 +139,7 @@ Standalone libcosmic app. No COSMIC Settings page (upstream code).
 
 ### Main window
 
-Top to bottom: the goal and the match switch, a row per display with its status and a Check
+Top to bottom: a drawing of the displays, arranged as the desktop has them, the goals as picture cards and the match switch, a row per display with its status and a Check
 button, what applies to the whole desktop (with an ⓘ), the meter's state beside the Calibrate
 button, and Expert details, closed.
 
@@ -155,8 +155,9 @@ button, and Expert details, closed.
 One step per screen, large text, one main button.
 
 1. **Let your displays warm up.** 15 minutes counted from when Meridian opened, skippable.
-2. **Hang the meter on the display.** The whole screen changes color, so the meter can hang
-   anywhere but the bottom edge. Meridian moves on when the readings follow the screen.
+2. **Put the meter on the display.** A drawing shows which one. Nothing is covered or measured
+   until the user says the meter is in place. If the readings then do not follow the screen,
+   Meridian uncovers it and asks again.
 3. **Adjusting brightness and color.** Automatic over DDC. Without DDC: live bars and one
    instruction at a time for the monitor's own controls.
 4. **Measuring colors**, then **checking the result.**
@@ -169,7 +170,7 @@ With matching on, steps 2 to 4 repeat per display. The patch covers the display 
 measured, so a caption along its bottom edge repeats the step and the time left.
 
 With another display connected, the patch leaves the keyboard alone, so work can go on there.
-A click on the patch gives it the keyboard until the pointer leaves. A Flatpak's full-screen
+A click on the patch gives it the keyboard, and a click elsewhere takes it back. A Flatpak's full-screen
 window cannot do this: the compositor decides its focus.
 
 ### Results

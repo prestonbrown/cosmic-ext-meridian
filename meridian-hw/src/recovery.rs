@@ -128,6 +128,7 @@ mod tests {
             name: identity.into(),
             connector: connector.into(),
             twins: twins.iter().map(|t| (*t).to_string()).collect(),
+            desk: None,
             meter_type: "e".into(),
         }
     }

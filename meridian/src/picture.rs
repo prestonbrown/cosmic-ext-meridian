@@ -53,27 +53,26 @@ const DIMMED: f64 = 0.22;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Line {
-    First,
-    Second,
+    /// By the display's place in the row.
+    Display(usize),
     Srgb,
 }
 
 impl Line {
     const fn look(self) -> ([u8; 3], f64, bool) {
+        const DISPLAYS: [[u8; 3]; 4] = [[255; 3], [0; 3], [0x80, 0, 0x90], [0xFF, 0xA0, 0]];
         match self {
-            Self::First => ([255; 3], 2.0, false),
-            Self::Second => ([0; 3], 2.0, false),
+            Self::Display(i) => (DISPLAYS[i % DISPLAYS.len()], 2.0, false),
             Self::Srgb => ([255; 3], 1.2, true),
         }
     }
 }
 
-pub fn line(display: usize) -> Line {
-    if display == 0 { Line::First } else { Line::Second }
-}
-
+/// What the display can show, where the measurements make a triangle.
 pub fn range_of(record: &Record) -> Option<Triangle> {
-    Some(gamut::triangle(record.primaries?.map(Xyz::chromaticity)))
+    let range = gamut::triangle(record.primaries?.map(Xyz::chromaticity));
+    // False for NaN too, which a reading of no light leads to.
+    (gamut::area(&range) > 1e-4).then_some(range)
 }
 
 pub fn srgb() -> Triangle {
@@ -234,8 +233,26 @@ mod tests {
     }
 
     #[test]
+    fn a_meter_that_saw_no_light_gives_no_range() {
+        let mut record: Record = serde_json::from_value(serde_json::json!({
+            "taken_at": 0, "kind": "Calibration", "goal": "Vivid",
+            "target": meridian_core::goal::Goal::Vivid.target(),
+            "white": Xyz::new(95.0, 100.0, 108.0), "before": null, "delta_uv": 0.0,
+            "accuracy": { "average": 0.0, "worst": 0.0 }, "brightness": null, "gains": null,
+            "profile": "", "meter_type": "e", "patches": 90, "matched_with": []
+        }))
+        .unwrap();
+        assert!(range_of(&record).is_none(), "a record from before ranges were kept");
+        let [r, g, b] = SRGB.map(|c| c.at_luminance(10.0));
+        record.primaries = Some([r, g, b]);
+        assert!(range_of(&record).is_some());
+        record.primaries = Some([r, Xyz::new(0.0, 0.0, 0.0), b]);
+        assert!(range_of(&record).is_none());
+    }
+
+    #[test]
     fn colors_a_display_can_show_are_lit_and_the_rest_are_dimmed() {
-        let c = draw(&[(Line::First, srgb())]);
+        let c = draw(&[(Line::Display(0), srgb())]);
         let white = pixel(&c, meridian_core::color::D65);
         assert!(white.iter().all(|v| *v > 245), "{white:?}");
         let [r, g, b, a] = pixel(&c, Chromaticity { x: 0.55, y: 0.35 });

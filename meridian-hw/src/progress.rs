@@ -1,16 +1,16 @@
 //! One bar and one time estimate for a whole run: every stage, on every display.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How far a run is. It carries its own time, so a bar can move between two reports.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Progress {
-    /// Seconds of work behind, in the current step, and in everything after it.
-    spent: f64,
+    /// Where the bar stands as this step begins.
+    begins_at: f32,
+    /// Seconds of work in the step, and in everything after it.
     step: f64,
     later: f64,
-    /// The bar and the time left never show less progress than was shown before.
-    floor: f32,
+    /// The time left is never shown above this.
     cap: f64,
     since: Instant,
 }
@@ -24,12 +24,16 @@ impl Progress {
         now.saturating_duration_since(self.since).as_secs_f64().min(self.step)
     }
 
-    /// 0 to 1.
+    /// 0 to 1. What is left of the bar always stands for what is left of the work, so it moves
+    /// on without stopping or going back when the estimate changes.
     pub fn fraction(&self, now: Instant) -> f32 {
-        let total = self.spent + self.step + self.later;
-        let done = self.spent + self.within_step(now);
-        let fraction = if total > 0.0 { done / total } else { 0.0 };
-        (fraction as f32).clamp(self.floor, 1.0)
+        let ahead = self.step + self.later;
+        let part = if ahead > 0.0 {
+            self.within_step(now) / ahead
+        } else {
+            0.0
+        };
+        self.begins_at + (1.0 - self.begins_at) * part as f32
     }
 
     fn left(&self, now: Instant) -> f64 {
@@ -64,7 +68,6 @@ pub struct Later {
 
 #[derive(Debug, Default)]
 pub struct Pace {
-    spent: f64,
     /// What finished readings should have taken, and what they took.
     expected: f64,
     taken: f64,
@@ -80,19 +83,16 @@ impl Pace {
 
     /// Ends the current step and begins the next one.
     pub fn next(&mut self, now: Instant, work: Work, later: Later) -> Progress {
-        let (mut floor, mut shown) = (0.0, f64::INFINITY);
+        let (mut begins_at, mut shown) = (0.0, f64::INFINITY);
         if let Some((before, progress)) = self.current {
             let took = now.saturating_duration_since(progress.since).as_secs_f64();
-            floor = progress.fraction(now);
+            begins_at = progress.fraction(now);
             shown = progress.left(now);
-            match before {
-                Work::Waiting => {}
-                Work::Fixed(_) => self.spent += took,
-                Work::Readings(usual) => {
-                    self.spent += took;
-                    self.expected += usual;
-                    self.taken += took;
-                }
+            if let Work::Readings(usual) = before {
+                // Done counts in full, also when it took less time than expected.
+                begins_at = progress.fraction(now + Duration::from_secs_f64(progress.step));
+                self.expected += usual;
+                self.taken += took;
             }
         }
         let speed = (Self::TRUST + self.taken) / (Self::TRUST + self.expected);
@@ -104,10 +104,9 @@ impl Pace {
         let later = later.fixed + later.readings * speed;
         let grew = step + later - shown;
         let progress = Progress {
-            spent: self.spent,
             step,
             later,
-            floor,
+            begins_at,
             cap: if grew < Self::WOBBLE { shown } else { f64::INFINITY },
             since: now,
         };
@@ -119,7 +118,6 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn one_estimate_holds_through_every_stage_and_never_goes_back() {
@@ -171,6 +169,23 @@ mod tests {
     }
 
     #[test]
+    fn a_meter_much_faster_than_expected_still_fills_the_bar_evenly() {
+        let begun = Instant::now();
+        let mut pace = Pace::default();
+        let mut shown = Vec::new();
+        for i in 0..100u32 {
+            let later = Later {
+                fixed: 0.0,
+                readings: f64::from(99 - i) * 4.6,
+            };
+            let now = begun + Duration::from_millis(60) * i;
+            shown.push(pace.next(now, Work::Readings(4.6), later).fraction(now));
+        }
+        assert!((0.4..0.6).contains(&shown[50]), "half done shows as {}", shown[50]);
+        assert!(shown[99] > 0.97, "the last one shows as {}", shown[99]);
+    }
+
+    #[test]
     fn a_step_that_overruns_holds_and_more_work_raises_only_the_time() {
         let begun = Instant::now();
         let at = |s| begun + Duration::from_secs(s);
@@ -193,5 +208,6 @@ mod tests {
         );
         assert_eq!(more.fraction(at(60)), p.fraction(at(60)));
         assert_eq!(more.left_words(at(60)), "About 11 minutes left");
+        assert!(more.fraction(at(65)) > more.fraction(at(60)), "the bar stands still");
     }
 }

@@ -24,13 +24,15 @@ impl Script {
         Self(words.split_whitespace().map(String::from).collect())
     }
 
-    /// The next press, if the app is ready for it. `keep` and `undo` wait for the result.
-    pub fn next(&mut self, busy: bool, review: bool) -> Option<Message> {
+    /// The next press, if the app is ready for it. `place` waits for the question about the
+    /// meter, `keep` and `undo` for the result.
+    pub fn next(&mut self, busy: bool, placing: bool, review: bool) -> Option<Message> {
         let word = self.0.front()?.as_str();
         let message = match word {
+            "place" if placing => Message::Command(Command::Continue),
             "keep" if review => Message::Command(Command::Keep),
             "undo" if review => Message::Command(Command::Undo),
-            "keep" | "undo" => return None,
+            "place" | "keep" | "undo" => return None,
             _ if busy => return None,
             "expert" => Message::Expert,
             "help" => Message::Help,

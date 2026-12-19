@@ -14,7 +14,7 @@ use meridian_core::color::{Chromaticity, Xyz};
 use meridian_core::ddc::MonitorControl;
 use meridian_core::sim::{SimMeter, SimPanel};
 
-use crate::patch::{PatchScreen, Scene};
+use crate::patch::{Desk, PatchScreen, Scene};
 use crate::session::{DisplayPlan, Rig, Screen, Station};
 
 #[derive(Default)]
@@ -24,6 +24,8 @@ struct Faults {
     readings_left: Cell<Option<usize>>,
     unplug_on_cancel: Cell<bool>,
     confirm: Cell<bool>,
+    misplaced: Cell<usize>,
+    covered: Cell<usize>,
 }
 
 #[derive(Default)]
@@ -72,6 +74,11 @@ impl FakeRig {
                 twins: Vec::new(),
                 name: name.clone(),
                 connector: format!("SIM-{}", i + 1),
+                desk: Some(Desk {
+                    at: ([0, 4096][i.min(1)], [0, 288][i.min(1)]),
+                    extent: [(4096, 1728), (3440, 1440)][i.min(1)],
+                    size: [(940, 400), (800, 335)][i.min(1)],
+                }),
                 meter_type: "e".into(),
             })
             .collect()
@@ -96,6 +103,16 @@ impl FakeRig {
         self.faults.unplug_on_cancel.set(true);
     }
 
+    /// The meter sees next to nothing for this many readings.
+    pub fn misplace_meter_for(&self, readings: usize) {
+        self.faults.misplaced.set(readings);
+    }
+
+    /// How often a display was covered with patches.
+    pub fn times_covered(&self) -> usize {
+        self.faults.covered.get()
+    }
+
     /// Presses Enter on every patch screen.
     pub fn confirm_on_screen(&self) {
         self.faults.confirm.set(true);
@@ -116,6 +133,7 @@ impl FakeRig {
 impl Rig for FakeRig {
     fn open(&mut self, display: &DisplayPlan) -> Result<Station> {
         let panel = self.find(display)?.1.clone();
+        self.faults.covered.set(self.faults.covered.get() + 1);
         let cancel = self.faults.cancel.borrow().clone();
         let real = self
             .real_output
@@ -187,6 +205,10 @@ impl Meter for FakeMeter {
             Some(0) => return Err(MeterError::Failed("the meter was unplugged".into())),
             Some(n) => self.faults.readings_left.set(Some(n - 1)),
             None => {}
+        }
+        if self.faults.misplaced.get() > 0 {
+            self.faults.misplaced.set(self.faults.misplaced.get() - 1);
+            return Ok(Xyz::new(0.4, 0.4, 0.4));
         }
         self.meter.read()
     }

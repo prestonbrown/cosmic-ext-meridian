@@ -92,7 +92,7 @@ pub fn swatch(white: Xyz, target: &Target) -> [f32; 3] {
 pub fn range_words(shown: &Triangle) -> String {
     let srgb = gamut::triangle(gamut::SRGB);
     // Rounded down, so only full coverage is called that.
-    let covers = (gamut::coverage(shown, &srgb) * 100.0 + 0.5).floor() as u32;
+    let covers = (gamut::coverage(shown, &srgb) * 100.0 + 1e-6).floor() as u32;
     let wider = (gamut::area(shown) / gamut::area(&srgb) - 1.0) * 100.0;
     if wider >= 5.0 {
         format!("{covers}% of sRGB, and {wider:.0}% wider")
@@ -113,16 +113,26 @@ pub fn match_words(a: &Record, b: &Record) -> String {
     format!("{whites}. Brightness is within {:.0}%.", (high / low - 1.0) * 100.0)
 }
 
-/// Screen color for a checked color, seen against the display's own white.
-pub fn chip(color: Xyz, white: Chromaticity) -> [f32; 3] {
+/// Screen colors for a color aimed for and the one measured, seen against the display's own
+/// white. Colors the window cannot show are both grayed equally, so a difference stays visible.
+pub fn chip(wanted: Xyz, measured: Xyz, white: Chromaticity) -> [[f32; 3]; 2] {
     let own = Target {
         white,
         luminance: 1.0,
         ..Goal::Accurate.target()
     };
-    balance(color, own)
-        .rgb
-        .map(|c| (c * color.y).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32)
+    let linear = [wanted, measured].map(|c| (c.y.clamp(0.0, 1.0), balance(c, own).rgb.map(|v| v * c.y)));
+    let mut keep = 1f64;
+    for (gray, rgb) in linear {
+        for v in rgb {
+            if v < 0.0 {
+                keep = keep.min(gray / (gray - v));
+            } else if v > 1.0 {
+                keep = keep.min((1.0 - gray) / (v - gray));
+            }
+        }
+    }
+    linear.map(|(gray, rgb)| rgb.map(|v| (gray + (v - gray) * keep).clamp(0.0, 1.0).powf(1.0 / 2.2) as f32))
 }
 
 pub fn chromaticity(c: Chromaticity) -> String {
@@ -218,13 +228,21 @@ mod tests {
     #[test]
     fn a_chip_of_the_display_white_is_white_and_gray_is_neutral() {
         let green = Chromaticity { x: 0.3110, y: 0.3418 };
-        assert!(
-            chip(green.at_luminance(1.0), green)
-                .iter()
-                .all(|c| (c - 1.0).abs() < 0.001)
-        );
-        let [r, g, b] = chip(green.at_luminance(0.2), green);
+        let [white, gray] = chip(green.at_luminance(1.0), green.at_luminance(0.2), green);
+        assert!(white.iter().all(|c| (c - 1.0).abs() < 0.001), "{white:?}");
+        let [r, g, b] = gray;
         assert!((r - g).abs() < 0.001 && (g - b).abs() < 0.001 && (0.4..0.6).contains(&g));
+    }
+
+    #[test]
+    fn a_wrong_color_outside_srgb_still_looks_wrong() {
+        // Two greens no sRGB window can show, clearly different from each other.
+        let a = Chromaticity { x: 0.265, y: 0.690 }.at_luminance(0.6);
+        let b = Chromaticity { x: 0.230, y: 0.700 }.at_luminance(0.6);
+        let [a, b] = chip(a, b, D65);
+        let most = (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max);
+        assert!(most > 0.02, "{a:?} and {b:?} look alike");
+        assert!(a[1] > a[0] && a[1] > a[2], "no longer green: {a:?}");
     }
 
     #[test]

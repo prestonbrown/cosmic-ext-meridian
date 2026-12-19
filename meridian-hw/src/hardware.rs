@@ -34,6 +34,7 @@ impl From<&Display> for DisplayPlan {
             twins: d.twins.clone(),
             name: d.name(),
             connector: d.connector.clone(),
+            desk: None,
             meter_type: DEFAULT_METER_TYPE.into(),
         }
     }

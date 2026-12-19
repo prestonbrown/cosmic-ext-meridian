@@ -16,7 +16,7 @@ use meridian_hw::hardware::HardwareRig;
 use meridian_hw::monitor::{Display, I2cMonitor, displays};
 use meridian_hw::patch::{PatchScreen, Scene};
 use meridian_hw::recovery;
-use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Event, Plan, run};
+use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Event, Plan, Step, run};
 use meridian_hw::spotread::SpotreadMeter;
 use meridian_hw::store::Kind;
 
@@ -198,7 +198,6 @@ fn adjust(
 fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
     let (events, inbox) = channel();
     let (answers, commands) = channel();
-    answers.send(if keep { Command::Keep } else { Command::Undo })?;
     let names: Vec<String> = plan.displays.iter().map(|d| d.name.clone()).collect();
     let begun = Instant::now();
     let printer = std::thread::spawn(move || {
@@ -213,8 +212,14 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
                     let now = Instant::now();
                     let (done, left) = (progress.fraction(now) * 100.0, progress.left_words(now));
                     println!("{at:6.1} s  {done:3.0}%  {left}. {}: {step:?}", names[display]);
+                    if matches!(step, Step::Place { .. }) {
+                        println!("Put the meter on {}, then press Enter", names[display]);
+                        let _ = std::io::stdin().read_line(&mut String::new());
+                        let _ = answers.send(Command::Continue);
+                    }
                 }
                 Event::Review(records) => {
+                    let _ = answers.send(if keep { Command::Keep } else { Command::Undo });
                     for (display, r) in records {
                         println!("{at:6.1} s  {}:", names[display]);
                         describe("  white", r.white, r.target.white);

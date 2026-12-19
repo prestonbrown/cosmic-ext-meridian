@@ -2,6 +2,7 @@
 //! wherever it hangs. A small caption along the bottom edge carries instructions and
 //! progress, because the patch can cover the only display there is.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,6 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -25,11 +25,11 @@ use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, Window
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_registry, delegate_seat,
+    delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers,
 };
-use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::globals::{GlobalList, registry_queue_init};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle, delegate_noop};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -148,23 +148,33 @@ struct App {
     seats: SeatState,
     shm: Shm,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
-    /// The user clicked the patch, and the pointer is still on it.
-    clicked: bool,
+    /// Key presses come here.
+    focused: bool,
     keys: Keys,
     /// Logical size, once the compositor has given one.
     size: Option<(u32, u32)>,
     /// The output's logical size, for a window the compositor gives no size.
     fallback_size: Option<(i32, i32)>,
     closed: bool,
-    waiting: Option<Sender<()>>,
+    /// Frames the compositor has yet to draw, oldest first, with who waits for each.
+    waiting: VecDeque<Option<Sender<()>>>,
 }
 
-fn interactivity(holds_keyboard: bool) -> KeyboardInteractivity {
-    if holds_keyboard {
-        KeyboardInteractivity::Exclusive
-    } else {
-        KeyboardInteractivity::None
+impl App {
+    fn new(globals: &GlobalList, qh: &QueueHandle<Self>, keys: Keys) -> Result<Self> {
+        Ok(Self {
+            registry: RegistryState::new(globals),
+            outputs: OutputState::new(globals, qh),
+            seats: SeatState::new(globals, qh),
+            shm: Shm::bind(globals, qh)?,
+            keyboard: None,
+            focused: false,
+            keys,
+            size: None,
+            fallback_size: None,
+            closed: false,
+            waiting: VecDeque::new(),
+        })
     }
 }
 
@@ -177,20 +187,7 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
         .bind(&qh, 1..=1, ())
         .context("the compositor has no viewporter")?;
     let inhibit: Option<ZwpIdleInhibitManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    let mut app = App {
-        registry: RegistryState::new(&globals),
-        outputs: OutputState::new(&globals, &qh),
-        seats: SeatState::new(&globals, &qh),
-        shm: Shm::bind(&globals, &qh)?,
-        keyboard: None,
-        pointer: None,
-        clicked: false,
-        keys,
-        size: None,
-        fallback_size: None,
-        closed: false,
-        waiting: None,
-    };
+    let mut app = App::new(&globals, &qh, keys)?;
     queue.roundtrip(&mut app)?;
     queue.roundtrip(&mut app)?;
 
@@ -204,10 +201,8 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
         })
         .with_context(|| format!("no output named {connector}"))?;
 
-    // With another display in use, the keyboard stays with whatever the user does there until
-    // they click the patch.
+    // With another display in use, the keyboard stays with whatever the user does there.
     let shares_keyboard = app.outputs.outputs().count() > 1;
-    let mut holds_keyboard = !shares_keyboard;
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
     let inhibitor = inhibit.as_ref().map(|m| m.create_inhibitor(&surface, &qh, ()));
@@ -217,7 +212,11 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
             let layer = layers.create_layer_surface(&qh, surface, Layer::Overlay, name, Some(&output));
             layer.set_anchor(Anchor::all());
             layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(interactivity(holds_keyboard));
+            layer.set_keyboard_interactivity(if shares_keyboard {
+                KeyboardInteractivity::None
+            } else {
+                KeyboardInteractivity::Exclusive
+            });
             layer.commit();
             Cover::Layer(layer)
         }
@@ -235,32 +234,21 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
 
     let asks_for_click = shares_keyboard && matches!(cover, Cover::Layer(_));
     let mut painter = Painter::new();
+    let mut takes_clicks: Option<LayerSurface> = None;
     let mut pool: Option<SlotPool> = None;
     let mut next: Option<(Scene, Option<Sender<()>>)> = None;
-    let mut showing: Option<(Scene, Instant)> = None;
+    // What is drawn, when, and whether its caption counts on the keyboard.
+    let mut showing: Option<(Scene, Instant, bool)> = None;
     loop {
         match inbox.try_recv() {
             Ok(Request::Show(scene, done)) => next = Some((scene, Some(done))),
             Err(TryRecvError::Empty) => {}
             Ok(Request::Close) | Err(TryRecvError::Disconnected) => break,
         }
-        if let Cover::Layer(layer) = &cover
-            && shares_keyboard
-            && holds_keyboard != app.clicked
-        {
-            holds_keyboard = app.clicked;
-            layer.set_keyboard_interactivity(interactivity(holds_keyboard));
-            layer.commit();
-            // The caption changes with it.
-            if next.is_none() {
-                next = showing.as_ref().map(|(scene, _)| (scene.clone(), None));
-            }
-        }
-        if next.is_none()
-            && app.waiting.is_none()
-            && let Some((scene, drawn)) = &showing
-            && scene.progress.is_some()
-            && drawn.elapsed() >= REDRAW
+        if app.waiting.is_empty()
+            && next.is_none()
+            && let Some((scene, drawn, focused)) = &showing
+            && (*focused != app.focused || (scene.progress.is_some() && drawn.elapsed() >= REDRAW))
         {
             next = Some((scene.clone(), None));
         }
@@ -278,7 +266,7 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
             };
             let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888)?;
             let mut captioned = scene.clone();
-            if asks_for_click && !holds_keyboard && !scene.detail.is_empty() {
+            if asks_for_click && !app.focused && !scene.detail.is_empty() {
                 captioned.detail = format!("Click here to use the keyboard: {}", scene.detail);
             }
             painter.paint(canvas, w as usize, h as usize, &captioned);
@@ -288,8 +276,22 @@ fn run(connector: &str, inbox: Receiver<Request>, keys: Keys) -> Result<()> {
             surface.damage_buffer(0, 0, w, h);
             surface.frame(&qh, surface.clone());
             surface.commit();
-            app.waiting = done;
-            showing = Some((scene, Instant::now()));
+            app.waiting.push_back(done);
+            // Asked for only once the patch is up: compositors focus a new surface that takes
+            // keys, but one already shown only when it is clicked.
+            if showing.is_none()
+                && shares_keyboard
+                && let Cover::Layer(layer) = &cover
+            {
+                takes_clicks = Some(layer.clone());
+            }
+            showing = Some((scene, Instant::now(), app.focused));
+        }
+        if app.waiting.is_empty()
+            && let Some(layer) = takes_clicks.take()
+        {
+            layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            layer.commit();
         }
         // Waits at most 10 ms for the compositor, so requests are never left long.
         queue.flush()?;
@@ -431,7 +433,7 @@ impl CompositorHandler for App {
     ) {
     }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        if let Some(done) = self.waiting.take() {
+        if let Some(Some(done)) = self.waiting.pop_front() {
             let _ = done.send(());
         }
     }
@@ -502,9 +504,6 @@ impl SeatHandler for App {
         if what == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
         }
-        if what == Capability::Pointer && self.pointer.is_none() {
-            self.pointer = self.seats.get_pointer(qh, &seat).ok();
-        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, what: Capability) {
         if what == Capability::Keyboard
@@ -512,31 +511,8 @@ impl SeatHandler for App {
         {
             k.release();
         }
-        if what == Capability::Pointer
-            && let Some(p) = self.pointer.take()
-        {
-            p.release();
-        }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-impl PointerHandler for App {
-    fn pointer_frame(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_pointer::WlPointer,
-        events: &[PointerEvent],
-    ) {
-        for event in events {
-            match event.kind {
-                PointerEventKind::Press { .. } => self.clicked = true,
-                PointerEventKind::Leave { .. } => self.clicked = false,
-                _ => {}
-            }
-        }
-    }
 }
 
 impl KeyboardHandler for App {
@@ -550,6 +526,7 @@ impl KeyboardHandler for App {
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.focused = true;
     }
     fn leave(
         &mut self,
@@ -559,6 +536,7 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.focused = false;
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, key: KeyEvent) {
         match key.keysym {
@@ -601,7 +579,6 @@ delegate_output!(App);
 delegate_shm!(App);
 delegate_seat!(App);
 delegate_keyboard!(App);
-delegate_pointer!(App);
 delegate_layer!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
@@ -610,6 +587,51 @@ delegate_noop!(App: WpViewporter);
 delegate_noop!(App: WpViewport);
 delegate_noop!(App: ZwpIdleInhibitManagerV1);
 delegate_noop!(App: ZwpIdleInhibitorV1);
+
+/// Where a display stands on the desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Desk {
+    /// Top left corner, and width and height, in the desktop's own units.
+    pub at: (i32, i32),
+    pub extent: (u32, u32),
+    /// Width and height in millimeters, as the display is turned.
+    pub size: (u32, u32),
+}
+
+/// Every output by connector, as the desktop arranges them. Empty when it cannot be asked.
+pub fn desk() -> Vec<(String, Desk)> {
+    ask_desk().unwrap_or_default()
+}
+
+fn ask_desk() -> Result<Vec<(String, Desk)>> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
+    let mut app = App::new(
+        &globals,
+        &queue.handle(),
+        Keys {
+            escape: Arc::default(),
+            enter: Arc::default(),
+        },
+    )?;
+    queue.roundtrip(&mut app)?;
+    queue.roundtrip(&mut app)?;
+    let found = app.outputs.outputs().filter_map(|o| {
+        let info = app.outputs.info(&o)?;
+        let (w, h) = info.physical_size;
+        let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+        let turned = info.logical_size.is_some_and(|(lw, lh)| (lw > lh) != (w > h));
+        let desk = Desk {
+            at: info.logical_position.unwrap_or(info.location),
+            extent: info
+                .logical_size
+                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))?,
+            size: if turned { (h, w) } else { (w, h) },
+        };
+        (w > 0 && h > 0).then_some((info.name?, desk))
+    });
+    Ok(found.collect())
+}
 
 #[cfg(test)]
 mod tests {

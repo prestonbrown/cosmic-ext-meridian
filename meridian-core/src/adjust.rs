@@ -5,7 +5,11 @@
 //! maximum, so no brightness is given up. The panel's response is not quite linear, so
 //! the solve repeats from each new reading until the white is within tolerance.
 //!
-//! Luminance: bisection on the brightness control, which is monotonic.
+//! Luminance: interpolation between measured ends of the brightness control, which is close
+//! to linear on most monitors and always monotonic.
+//!
+//! A panel's white shifts a little with its brightness, so [`adjust_display`] settles the
+//! two together.
 
 use thiserror::Error;
 
@@ -37,6 +41,12 @@ fn read(meter: &mut impl Meter) -> Result<Xyz, MeterError> {
 pub trait Meter {
     /// One reading of whatever the meter is placed on.
     fn read(&mut self) -> Result<Xyz, MeterError>;
+}
+
+impl Meter for Box<dyn Meter> {
+    fn read(&mut self) -> Result<Xyz, MeterError> {
+        (**self).read()
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -128,8 +138,20 @@ pub fn adjust_white(
     cfg: WhiteConfig,
 ) -> Result<WhiteResult, AdjustError> {
     let start = ctrl.gains()?;
-    let start_xyz = read(meter)?;
+    let shown = read(meter)?;
+    let response = probe_gains(ctrl, meter, start, shown, cfg)?;
+    solve_white(ctrl, meter, target, &response, (start, shown), cfg)
+}
 
+/// Measures how XYZ answers to each gain around `start`, and returns the inverse: how the
+/// gains answer to XYZ.
+fn probe_gains(
+    ctrl: &mut impl MonitorControl,
+    meter: &mut impl Meter,
+    start: [u16; 3],
+    start_xyz: Xyz,
+    cfg: WhiteConfig,
+) -> Result<Mat3, AdjustError> {
     // Sensitivity of XYZ to each gain, column per channel.
     let mut jac = [[0.0; 3]; 3];
     for ch in 0..3 {
@@ -148,9 +170,20 @@ pub fn adjust_white(
         }
     }
     ctrl.set_gains(start)?;
-    let inv = invert(jac).ok_or(AdjustError::NoResponse)?;
+    invert(jac).ok_or(AdjustError::NoResponse)
+}
+
+/// Iterates from `(gains, reading)` to the target white.
+fn solve_white(
+    ctrl: &mut impl MonitorControl,
+    meter: &mut impl Meter,
+    target: Chromaticity,
+    inv: &Mat3,
+    (start, start_xyz): ([u16; 3], Xyz),
+    cfg: WhiteConfig,
+) -> Result<WhiteResult, AdjustError> {
     let unit = vec(target.at_luminance(1.0));
-    let b = mul(&inv, unit);
+    let b = mul(inv, unit);
 
     let mut gains = start;
     let mut xyz = start_xyz;
@@ -158,7 +191,7 @@ pub fn adjust_white(
     for iteration in 0..cfg.max_iterations {
         // Linear model around the latest reading: XYZ(g) = xyz + J (g - gains).
         // Gains giving k·target: g = a + k·b with a = gains - J⁻¹ xyz.
-        let jx = mul(&inv, vec(xyz));
+        let jx = mul(inv, vec(xyz));
         let a = [0, 1, 2].map(|i| f64::from(gains[i]) - jx[i]);
         let k = (0..3)
             .filter(|&i| b[i] > 0.0)
@@ -216,7 +249,9 @@ pub fn adjust_white(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LuminanceResult {
     pub brightness: u16,
-    pub measured: f64,
+    pub measured: Xyz,
+    /// The luminance at full brightness.
+    pub max: f64,
     /// False when the target is outside what the brightness control can reach.
     pub reached: bool,
 }
@@ -228,44 +263,119 @@ pub fn adjust_luminance(
     target: f64,
     max_brightness: u16,
 ) -> Result<LuminanceResult, AdjustError> {
-    fn read_at(ctrl: &mut impl MonitorControl, meter: &mut impl Meter, b: u16) -> Result<f64, AdjustError> {
+    fn read_at(ctrl: &mut impl MonitorControl, meter: &mut impl Meter, b: u16) -> Result<(u16, Xyz), AdjustError> {
         ctrl.set(Vcp::Brightness, b)?;
-        Ok(read(meter)?.y)
+        Ok((b, read(meter)?))
     }
-    let top = read_at(ctrl, meter, max_brightness)?;
-    if top < target {
-        return Ok(LuminanceResult {
-            brightness: max_brightness,
-            measured: top,
-            reached: false,
-        });
+    let mut hi = read_at(ctrl, meter, max_brightness)?;
+    let max = hi.1.y;
+    let done = |at: (u16, Xyz), reached| LuminanceResult {
+        brightness: at.0,
+        measured: at.1,
+        max,
+        reached,
+    };
+    if max < target {
+        return Ok(done(hi, false));
     }
-    let (mut lo, mut hi) = (0u16, max_brightness);
-    let mut best = (max_brightness, top);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        let y = read_at(ctrl, meter, mid)?;
-        if (y - target).abs() < (best.1 - target).abs() {
-            best = (mid, y);
+    let mut lo = read_at(ctrl, meter, 0)?;
+    if lo.1.y > target {
+        return Ok(done(lo, false));
+    }
+    let mut last = lo.0;
+    while hi.0 - lo.0 > 1 {
+        let per_step = (hi.1.y - lo.1.y) / f64::from(hi.0 - lo.0);
+        let nearest = if hi.1.y - target < target - lo.1.y { hi } else { lo };
+        if (nearest.1.y - target).abs() <= per_step / 2.0 {
+            break;
         }
-        if y < target { lo = mid } else { hi = mid }
+        let guess = f64::from(lo.0) + (target - lo.1.y) / per_step;
+        let next = read_at(ctrl, meter, (guess.round() as u16).clamp(lo.0 + 1, hi.0 - 1))?;
+        last = next.0;
+        if next.1.y < target { lo = next } else { hi = next }
     }
-    let mut reached = true;
-    if lo == 0 {
-        // Every reading was at or above the target, so the bottom of the range is unmeasured.
-        let y0 = read_at(ctrl, meter, 0)?;
-        if (y0 - target).abs() < (best.1 - target).abs() {
-            best = (0, y0);
-        }
-        reached = y0 <= target;
-    }
-    if ctrl.get(Vcp::Brightness)? != best.0 {
+    let best = if hi.1.y - target < target - lo.1.y { hi } else { lo };
+    if last != best.0 {
         ctrl.set(Vcp::Brightness, best.0)?;
     }
-    Ok(LuminanceResult {
-        brightness: best.0,
-        measured: best.1,
-        reached,
+    Ok(done(best, true))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayResult {
+    /// `None` when the gains were not to be touched.
+    pub white: Option<WhiteOutcome>,
+    /// The final white, at the final brightness.
+    pub measured: Xyz,
+    pub delta_uv: f64,
+    pub luminance: LuminanceResult,
+}
+
+/// Brings a monitor to a white point and luminance together. With `gains` false only the
+/// brightness is adjusted, for presets that fix their own white.
+pub fn adjust_display(
+    ctrl: &mut impl MonitorControl,
+    meter: &mut impl Meter,
+    white: Chromaticity,
+    luminance: f64,
+    gains: bool,
+    cfg: WhiteConfig,
+) -> Result<DisplayResult, AdjustError> {
+    const ROUNDS: usize = 3;
+    let mut lum = adjust_luminance(ctrl, meter, luminance, 100)?;
+    if !gains {
+        return Ok(DisplayResult {
+            white: None,
+            measured: lum.measured,
+            delta_uv: lum.measured.chromaticity().delta_uv(white),
+            luminance: lum,
+        });
+    }
+    let above = f64::from(100 - lum.brightness).max(1.0);
+    let per_step = ((lum.max - lum.measured.y) / above).max(lum.max / 400.0);
+    let mut now = (ctrl.gains()?, lum.measured);
+    let mut inv = probe_gains(ctrl, meter, now.0, now.1, cfg)?;
+    let mut outcome = WhiteOutcome::BestEffort;
+    for _ in 0..ROUNDS {
+        let before = now.1.y;
+        let w = solve_white(ctrl, meter, white, &inv, now, cfg)?;
+        outcome = w.outcome;
+        now = (w.gains, w.measured);
+        lum.max *= now.1.y / before;
+
+        // The gains took some light; give it back with brightness.
+        let steps = ((luminance - now.1.y) / per_step).round();
+        let brightness = (f64::from(lum.brightness) + steps).clamp(0.0, 100.0) as u16;
+        if brightness != lum.brightness {
+            ctrl.set(Vcp::Brightness, brightness)?;
+            lum.brightness = brightness;
+            let dimmer = now.1.y;
+            now.1 = read(meter)?;
+            // Every channel's response grew with the brightness.
+            let grew = now.1.y / dimmer;
+            inv = inv.map(|row| row.map(|v| v / grew));
+        }
+        let settled = now.1.chromaticity().delta_uv(white) <= cfg.tolerance_uv;
+        let close = (now.1.y - luminance).abs() <= (per_step * 0.6).max(luminance * 0.005) || brightness == 100;
+        if (settled && close) || outcome == WhiteOutcome::Unreachable {
+            break;
+        }
+    }
+    let delta_uv = now.1.chromaticity().delta_uv(white);
+    if outcome != WhiteOutcome::Unreachable {
+        outcome = if delta_uv <= cfg.tolerance_uv {
+            WhiteOutcome::Converged
+        } else {
+            WhiteOutcome::BestEffort
+        };
+    }
+    lum.measured = now.1;
+    lum.reached = lum.reached && lum.max >= luminance * 0.99;
+    Ok(DisplayResult {
+        white: Some(outcome),
+        measured: now.1,
+        delta_uv,
+        luminance: lum,
     })
 }
 
@@ -469,6 +579,54 @@ mod tests {
         };
         let err = adjust_white(&mut panel.control(), &mut panel.meter(), D65, cfg).unwrap_err();
         assert_eq!(err, AdjustError::NoResponse);
+    }
+
+    #[test]
+    fn white_still_matches_at_the_final_brightness_on_a_panel_that_drifts() {
+        let panel = adjustable_panel(0.0);
+        panel.with(|p| p.white_drift = 0.08);
+        let cfg = WhiteConfig::default();
+        let r = adjust_display(&mut panel.control(), &mut panel.meter(), D65, 120.0, true, cfg).unwrap();
+        let shown = true_white(&panel);
+        assert!(shown.chromaticity().delta_uv(D65) <= 0.002, "{r:?}");
+        assert!((shown.y - 120.0).abs() <= 1.2, "{r:?}");
+        assert_eq!(r.measured, shown);
+        let max = panel.with(|p| {
+            p.brightness = 100;
+            p.white().y
+        });
+        assert!((r.luminance.max - max).abs() < max * 0.03, "{r:?} but shows {max}");
+        assert!(
+            panel.with(|p| p.readings) <= 14,
+            "{} readings",
+            panel.with(|p| p.readings)
+        );
+    }
+
+    #[test]
+    fn brightness_only_leaves_gains_alone() {
+        let panel = adjustable_panel(0.0);
+        let before = panel.control().gains().unwrap();
+        let cfg = WhiteConfig::default();
+        let r = adjust_display(&mut panel.control(), &mut panel.meter(), D65, 120.0, false, cfg).unwrap();
+        assert_eq!(panel.control().gains().unwrap(), before);
+        assert_eq!(r.white, None);
+        assert!((true_white(&panel).y - 120.0).abs() <= 1.1);
+    }
+
+    #[test]
+    fn luminance_takes_few_readings_even_on_a_curved_control() {
+        for curve in [1.0, 1.6, 0.7] {
+            let panel = adjustable_panel(0.0);
+            panel.with(|p| p.brightness_response = curve);
+            let r = adjust_luminance(&mut panel.control(), &mut panel.meter(), 120.0, 100).unwrap();
+            assert!((true_white(&panel).y - 120.0).abs() <= 2.0, "curve {curve}: {r:?}");
+            assert!(
+                panel.with(|p| p.readings) <= 8,
+                "curve {curve}: {} readings",
+                panel.with(|p| p.readings)
+            );
+        }
     }
 
     #[test]

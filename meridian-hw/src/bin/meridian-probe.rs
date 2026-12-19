@@ -3,16 +3,22 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use meridian_core::adjust::{Meter, WhiteConfig, adjust_luminance, adjust_white};
+use meridian_core::adjust::{Meter, WhiteConfig, adjust_display};
 use meridian_core::color::{Chromaticity, D50, D65, Xyz};
 use meridian_core::ddc::{MonitorControl, PanelState, Snapshot, Vcp};
-use meridian_hw::monitor::{I2cMonitor, monitors};
+use meridian_core::goal::Goal;
+use meridian_hw::hardware::HardwareRig;
+use meridian_hw::monitor::{Display, I2cMonitor, displays};
+use meridian_hw::patch::{PatchScreen, Scene};
 use meridian_hw::recovery;
+use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Event, Plan, Step, run};
 use meridian_hw::spotread::SpotreadMeter;
+use meridian_hw::store::Kind;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -34,7 +40,7 @@ enum Cmd {
         display_type: String,
     },
     /// Adjust a monitor to a white point and brightness, then put its settings back.
-    /// The meter must be on a full white area of that monitor
+    /// The meter can be anywhere on that monitor
     Adjust {
         /// Part of the monitor's name, such as U4025QW
         #[arg(long)]
@@ -50,11 +56,47 @@ enum Cmd {
         #[arg(long)]
         keep: bool,
     },
+    /// Calibrate and profile displays, then undo unless --keep is given
+    Calibrate {
+        /// Part of a display's name; repeat for several, which are then matched
+        #[arg(long, required = true)]
+        display: Vec<String>,
+        #[arg(long, value_enum, default_value_t = GoalArg::Vivid)]
+        goal: GoalArg,
+        #[arg(long)]
+        luminance: Option<f64>,
+        #[arg(long, default_value_t = 90)]
+        patches: usize,
+        #[arg(long)]
+        keep: bool,
+        /// Compare with the last calibration instead of making a new one
+        #[arg(long)]
+        check: bool,
+    },
     /// Put back the settings of a monitor left changed by an interrupted run
     Restore {
         #[arg(long)]
         display: String,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GoalArg {
+    Vivid,
+    Accurate,
+    Photo,
+    Print,
+}
+
+impl From<GoalArg> for Goal {
+    fn from(g: GoalArg) -> Self {
+        match g {
+            GoalArg::Vivid => Goal::Vivid,
+            GoalArg::Accurate => Goal::Accurate,
+            GoalArg::Photo => Goal::Photo,
+            GoalArg::Print => Goal::Print,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -72,16 +114,42 @@ impl White {
     }
 }
 
-fn find(name: &str) -> Result<I2cMonitor> {
-    let mut found: Vec<_> = monitors()
+fn find(name: &str) -> Result<Display> {
+    let mut found: Vec<_> = displays()
         .into_iter()
-        .filter(|m| m.id.name.as_deref().unwrap_or_default().contains(name) || m.id.key().contains(name))
+        .filter(|d| d.name().contains(name) || d.id.key().contains(name) || d.connector == name)
         .collect();
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => bail!("no monitor matches {name:?}"),
-        n => bail!("{n} monitors match {name:?}"),
+        0 => bail!("no display matches {name:?}"),
+        n => bail!("{n} displays match {name:?}"),
     }
+}
+
+fn controllable(name: &str) -> Result<(Display, I2cMonitor)> {
+    let mut display = find(name)?;
+    let control = display.control.take().context("this display has no DDC control")?;
+    Ok((display, control))
+}
+
+/// Fails unless the meter's reading follows what this display shows.
+fn check_placement(screen: &PatchScreen, meter: &mut impl Meter) -> Result<()> {
+    let show = |level: u8| {
+        screen.show(Scene {
+            rgb: [level; 3],
+            fill: true,
+            ..Scene::default()
+        })
+    };
+    show(128)?;
+    let gray = meter.read()?.y;
+    show(255)?;
+    let white = meter.read()?.y;
+    println!("placement: gray {gray:.1}, white {white:.1} cd/m2");
+    if white < 5.0 || gray > white * 0.6 {
+        bail!("the meter is not on this display");
+    }
+    Ok(())
 }
 
 fn describe(label: &str, xyz: Xyz, target: Chromaticity) {
@@ -96,13 +164,13 @@ fn describe(label: &str, xyz: Xyz, target: Chromaticity) {
 }
 
 /// Restores the monitor, checks that it took, and only then forgets the snapshot.
-fn restore(monitor: &mut I2cMonitor, snapshot: &Snapshot, dir: &Path) -> Result<()> {
+fn restore(monitor: &mut I2cMonitor, key: &str, snapshot: &Snapshot, dir: &Path) -> Result<()> {
     snapshot.restore(monitor).context("restoring the monitor")?;
     let now = PanelState::read(monitor)?;
     if now != snapshot.original {
         bail!("the monitor reports {now:?} after restoring {:?}", snapshot.original);
     }
-    recovery::clear(dir, &monitor.id.key())?;
+    recovery::clear(dir, key)?;
     println!("restored: {now:?}");
     Ok(())
 }
@@ -110,37 +178,67 @@ fn restore(monitor: &mut I2cMonitor, snapshot: &Snapshot, dir: &Path) -> Result<
 /// Returns an error when the white or brightness target was missed.
 fn adjust(
     monitor: &mut I2cMonitor,
+    connector: &str,
     display_type: &str,
     white: Chromaticity,
     luminance: f64,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let begun = Instant::now();
-    let mut meter = SpotreadMeter::start(display_type, cancel)?;
+    let mut meter = SpotreadMeter::start(display_type, cancel.clone())?;
     println!("meter ready in {:.1} s", begun.elapsed().as_secs_f64());
+    let screen = PatchScreen::open(connector, cancel)?;
+    check_placement(&screen, &mut meter)?;
     describe("before", meter.read()?, white);
 
     let t = Instant::now();
-    let w = adjust_white(monitor, &mut meter, white, WhiteConfig::default())?;
-    println!(
-        "white: {:?} with gains {:?} in {:.1} s",
-        w.outcome,
-        w.gains,
-        t.elapsed().as_secs_f64()
-    );
-    describe("white", w.measured, white);
-
-    let t = Instant::now();
-    let l = adjust_luminance(monitor, &mut meter, luminance, 100)?;
-    println!(
-        "brightness: {} gives {:.1} cd/m2 (target {luminance}, reached: {}) in {:.1} s",
-        l.brightness,
-        l.measured,
-        l.reached,
-        t.elapsed().as_secs_f64()
-    );
+    let r = adjust_display(monitor, &mut meter, white, luminance, true, WhiteConfig::default())?;
+    println!("{r:?}");
+    println!("gains {:?} in {:.1} s", monitor.gains()?, t.elapsed().as_secs_f64());
     describe("after", meter.read()?, white);
     println!("total {:.1} s", begun.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    let (events, inbox) = channel();
+    let (answers, commands) = channel();
+    answers.send(if keep { Command::Keep } else { Command::Undo })?;
+    let names: Vec<String> = plan.displays.iter().map(|d| d.name.clone()).collect();
+    let begun = Instant::now();
+    let printer = std::thread::spawn(move || {
+        for event in inbox {
+            let at = begun.elapsed().as_secs();
+            match event {
+                Event::Step {
+                    step: Step::Measure { done, .. },
+                    ..
+                } if done % 20 != 0 => {}
+                Event::Step { display, step } => println!("{at:4} s  {}: {step:?}", names[display]),
+                Event::Review(records) => {
+                    for (display, r) in records {
+                        println!("{at:4} s  {}:", names[display]);
+                        describe("  white", r.white, r.target.white);
+                        println!("  accuracy: {:?}", r.accuracy);
+                        println!(
+                            "  brightness {:?}, gains {:?}, {} patches",
+                            r.brightness, r.gains, r.patches
+                        );
+                    }
+                }
+            }
+        }
+    });
+    let mut rig = HardwareRig::new(cancel.clone());
+    let channels = Channels {
+        events,
+        commands,
+        cancel,
+    };
+    let ending = run(&plan, &mut rig, &channels);
+    drop(channels);
+    let _ = printer.join();
+    println!("{:?} after {} s", ending?, begun.elapsed().as_secs());
     Ok(())
 }
 
@@ -152,17 +250,14 @@ fn main() -> Result<()> {
 
     match Cli::parse().command {
         Cmd::List => {
-            for mut m in monitors() {
-                println!(
-                    "{} on {}",
-                    m.id.name.clone().unwrap_or_else(|| m.id.key()),
-                    m.bus.display()
-                );
-                match PanelState::read(&mut m) {
-                    Ok(s) => println!("  {s:?}"),
-                    Err(e) => println!("  no DDC control: {e}"),
+            for mut d in displays() {
+                println!("{} on {}", d.name(), d.connector);
+                match d.control.as_mut().map(PanelState::read) {
+                    Some(Ok(s)) => println!("  {s:?}"),
+                    Some(Err(e)) => println!("  DDC does not answer: {e}"),
+                    None => println!("  no DDC control"),
                 }
-                if recovery::load(&dir, &m.id.key())?.is_some() {
+                if recovery::load(&dir, &d.id.key())?.is_some() {
                     println!("  left changed by an interrupted run; use restore");
                 }
             }
@@ -186,15 +281,22 @@ fn main() -> Result<()> {
             display_type,
             keep,
         } => {
-            let mut monitor = find(&display)?;
-            let key = monitor.id.key();
+            let (display, mut monitor) = controllable(&display)?;
+            let key = display.id.key();
             if recovery::load(&dir, &key)?.is_some() {
                 bail!("an earlier run left this monitor changed; run restore first");
             }
             let snapshot = Snapshot::capture(&mut monitor)?;
             recovery::save(&dir, &key, &snapshot)?;
             println!("saved: {snapshot:?}");
-            let result = adjust(&mut monitor, &display_type, white.chromaticity(), luminance, cancel);
+            let result = adjust(
+                &mut monitor,
+                &display.connector,
+                &display_type,
+                white.chromaticity(),
+                luminance,
+                cancel,
+            );
             if keep && result.is_ok() {
                 recovery::clear(&dir, &key)?;
                 println!(
@@ -203,15 +305,42 @@ fn main() -> Result<()> {
                     monitor.gains()?
                 );
             } else {
-                let restored = restore(&mut monitor, &snapshot, &dir);
+                let restored = restore(&mut monitor, &key, &snapshot, &dir);
                 result?;
                 restored?;
             }
         }
+        Cmd::Calibrate {
+            display,
+            goal,
+            luminance,
+            patches,
+            keep,
+            check,
+        } => {
+            let goal = Goal::from(goal);
+            let mut target = goal.target();
+            target.luminance = luminance.unwrap_or(target.luminance);
+            let displays = display
+                .iter()
+                .map(|d| Ok(DisplayPlan::from(&find(d)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let plan = Plan {
+                kind: if check { Kind::Check } else { Kind::Calibration },
+                goal,
+                target,
+                matching: displays.len() > 1,
+                displays,
+                patches,
+                dirs: Dirs::standard().context("no home directory")?,
+            };
+            calibrate(plan, keep, cancel)?;
+        }
         Cmd::Restore { display } => {
-            let mut monitor = find(&display)?;
-            match recovery::load(&dir, &monitor.id.key())? {
-                Some(snapshot) => restore(&mut monitor, &snapshot, &dir)?,
+            let (display, mut monitor) = controllable(&display)?;
+            let key = display.id.key();
+            match recovery::load(&dir, &key)? {
+                Some(snapshot) => restore(&mut monitor, &key, &snapshot, &dir)?,
                 None => println!("nothing to restore"),
             }
         }

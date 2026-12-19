@@ -15,15 +15,53 @@ const ATTEMPTS: usize = 4;
 const PRESET_SETTLE: Duration = Duration::from_millis(1500);
 const WRITE_SETTLE: Duration = Duration::from_millis(100);
 
-pub struct I2cMonitor {
+/// A connected display. Laptop panels and some monitors have no DDC control.
+pub struct Display {
     pub id: DisplayId,
+    /// The output's name in the compositor, such as `DP-2`.
+    pub connector: String,
+    pub control: Option<I2cMonitor>,
+}
+
+impl Display {
+    pub fn name(&self) -> String {
+        self.id.name.clone().unwrap_or_else(|| self.id.key())
+    }
+}
+
+pub struct I2cMonitor {
     pub bus: PathBuf,
     ddc: I2cDeviceDdc,
 }
 
-/// Every monitor with a readable EDID, in bus order. Buses that are not graphics outputs
-/// are never touched: an SMBus can hold memory modules and board sensors.
-pub fn monitors() -> Vec<I2cMonitor> {
+/// Every connected display, ordered by connector.
+pub fn displays() -> Vec<Display> {
+    let mut buses = i2c_monitors();
+    let mut found: Vec<(String, Vec<u8>)> = fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            // Entries are named for the card and the connector: card0-DP-2.
+            let name = e.file_name().to_str()?.split_once('-')?.1.to_string();
+            Some((name, fs::read(e.path().join("edid")).ok()?))
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .filter_map(|(connector, edid)| {
+            let id = DisplayId::parse(&edid)?;
+            let at = buses.iter().position(|(bus_edid, _)| edid.starts_with(bus_edid));
+            let control = at.map(|i| buses.remove(i).1);
+            Some(Display { id, connector, control })
+        })
+        .collect()
+}
+
+/// Every i2c bus with a monitor on it, with the first block of its EDID. Buses that are not
+/// graphics outputs are never touched: an SMBus can hold memory modules and board sensors.
+fn i2c_monitors() -> Vec<([u8; 128], I2cMonitor)> {
     let mut buses: Vec<u32> = fs::read_dir("/sys/bus/i2c/devices")
         .into_iter()
         .flatten()
@@ -43,13 +81,13 @@ fn is_graphics_bus(name: &str) -> bool {
     !name.contains("SMBus") && GRAPHICS.iter().any(|g| name.contains(g))
 }
 
-fn open(bus: u32) -> Option<I2cMonitor> {
+fn open(bus: u32) -> Option<([u8; 128], I2cMonitor)> {
     let bus = PathBuf::from(format!("/dev/i2c-{bus}"));
     let mut ddc = ddc_i2c::from_i2c_device(&bus).ok()?;
     let mut edid = [0u8; 128];
     ddc.read_edid(0, &mut edid).ok()?;
-    let id = DisplayId::parse(&edid)?;
-    Some(I2cMonitor { id, bus, ddc })
+    DisplayId::parse(&edid)?;
+    Some((edid, I2cMonitor { bus, ddc }))
 }
 
 /// Runs a DDC exchange until it succeeds: single exchanges fail now and then on a healthy bus.

@@ -28,6 +28,12 @@ pub struct SimMonitor {
     pub fixed_looks: BTreeMap<u16, [f64; 3]>,
     /// XYZ of each primary at full drive and brightness 100.
     pub primaries: [Xyz; 3],
+    /// What the panel is showing, 0 to 255.
+    pub patch: [u8; 3],
+    /// Exponent of the brightness control's response; 1 is linear.
+    pub brightness_response: f64,
+    /// Relative loss of blue from full brightness to none.
+    pub white_drift: f64,
     /// Exponent of the gain response; 1 is linear.
     pub gain_response: f64,
     /// Relative meter noise amplitude, 0 for exact readings.
@@ -73,6 +79,9 @@ impl SimMonitor {
                 (0x04, [1.0, 0.92, 0.70]),
             ]),
             primaries,
+            patch: [255; 3],
+            brightness_response: 1.0,
+            white_drift: 0.0,
             gain_response: 1.1,
             noise: 0.0,
             noise_state: 0x2545_F491_4F6C_DD1D,
@@ -101,13 +110,27 @@ impl SimMonitor {
 
     /// The white the panel shows right now, without meter noise.
     pub fn white(&self) -> Xyz {
+        self.shown([255; 3])
+    }
+
+    /// What the panel shows for a patch, without meter noise: gamma 2.2 over a faint black.
+    pub fn shown(&self, patch: [u8; 3]) -> Xyz {
+        const BLACK: f64 = 0.001;
         let drive = self.channel_drive();
-        let level = 0.15 + 0.85 * f64::from(self.brightness) / 100.0;
+        let dim = (f64::from(self.brightness) / 100.0).powf(self.brightness_response);
+        let level = 0.15 + 0.85 * dim;
         let mut out = Xyz::new(0.0, 0.0, 0.0);
-        for (p, d) in self.primaries.iter().zip(drive) {
-            out.x += p.x * d * level;
-            out.y += p.y * d * level;
-            out.z += p.z * d * level;
+        for (i, p) in self.primaries.iter().enumerate() {
+            let light = BLACK + (1.0 - BLACK) * (f64::from(patch[i]) / 255.0).powf(2.2);
+            let drift = if i == 2 {
+                1.0 - self.white_drift * (1.0 - dim)
+            } else {
+                1.0
+            };
+            let k = drive[i] * level * light * drift;
+            out.x += p.x * k;
+            out.y += p.y * k;
+            out.z += p.z * k;
         }
         out
     }
@@ -124,7 +147,7 @@ impl SimMonitor {
 
     fn measure(&mut self) -> Xyz {
         self.readings += 1;
-        let w = self.white();
+        let w = self.shown(self.patch);
         Xyz::new(
             w.x * (1.0 + self.next_noise()),
             w.y * (1.0 + self.next_noise()),

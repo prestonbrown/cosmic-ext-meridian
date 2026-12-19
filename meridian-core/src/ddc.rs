@@ -67,6 +67,15 @@ pub trait MonitorControl {
     }
 }
 
+impl MonitorControl for Box<dyn MonitorControl> {
+    fn get(&mut self, vcp: Vcp) -> Result<u16, DdcError> {
+        (**self).get(vcp)
+    }
+    fn set(&mut self, vcp: Vcp, value: u16) -> Result<(), DdcError> {
+        (**self).set(vcp, value)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelState {
     pub preset: u16,
@@ -214,6 +223,15 @@ mod tests {
         let before = panel.with(|p| p.state());
         let snap = adjust_and_restore(&panel);
         assert_eq!(snap.user_slot.preset, USER2, "should not leave the user's own preset");
+        assert_eq!(panel.with(|p| p.state()), before);
+    }
+
+    #[test]
+    fn capture_that_fails_partway_returns_to_the_original_preset() {
+        let panel = SimPanel::u4025qw();
+        panel.with(|p| p.fail_next_write = Some(Vcp::GainRed));
+        let before = panel.with(|p| p.state());
+        assert!(Snapshot::capture(&mut panel.control()).is_err());
         assert_eq!(panel.with(|p| p.state()), before);
     }
 

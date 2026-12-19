@@ -8,10 +8,7 @@ use meridian_core::ddc::Snapshot;
 
 /// `$XDG_STATE_HOME/meridian/restore`, or its default under the home directory.
 pub fn default_dir() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    let state = crate::store::xdg_dir("XDG_STATE_HOME", ".local/state")?;
     Some(state.join("meridian/restore"))
 }
 

@@ -19,6 +19,97 @@ const REPLY_LIMIT: Duration = Duration::from_secs(45);
 /// Time for the panel to show a change before it is measured.
 const PANEL_SETTLE: Duration = Duration::from_millis(400);
 
+/// A connected meter and the display types it can correct for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeterInfo {
+    pub name: String,
+    pub display_types: Vec<DisplayType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayType {
+    /// spotread's `-y` letter.
+    pub letter: String,
+    pub name: String,
+}
+
+impl MeterInfo {
+    /// Spyder 4 and 5 know only generic displays until the maker's data is imported.
+    pub fn needs_import(&self) -> bool {
+        let spyder = self.name.contains("Spyder4") || self.name.contains("Spyder5");
+        spyder && !self.display_types.iter().any(|t| t.name.contains("LED"))
+    }
+}
+
+/// The connected meter, or `None`. Takes a few seconds, because Argyll looks at every port.
+pub fn connected_meter() -> std::io::Result<Option<MeterInfo>> {
+    let out = Command::new("spotread").arg("-?").stdin(Stdio::null()).output()?;
+    let text = [out.stdout, out.stderr].concat();
+    Ok(parse_usage(&String::from_utf8_lossy(&text)))
+}
+
+/// Reads the first instrument and its display types from spotread's usage text.
+fn parse_usage(text: &str) -> Option<MeterInfo> {
+    let mut lines = text.lines();
+    let first = lines.find(|l| l.trim_start().starts_with("1 = '"))?;
+    // Serial ports are listed too, without an instrument name.
+    let name = first.split_once('(')?.1.trim_end().strip_suffix(")'")?.to_string();
+    let mut display_types = Vec::new();
+    let options = lines.skip_while(|l| !l.starts_with(" -y"));
+    for (i, line) in options.enumerate() {
+        if i > 0 && line.starts_with(" -") {
+            break;
+        }
+        let line = line.trim_start_matches(" -y").trim_start();
+        let Some((letters, rest)) = line.split_once(' ') else {
+            break;
+        };
+        // `Spyder5: LCD, White LED Backlight`; `Other:` describes other instruments.
+        let Some((owner, label)) = rest.trim().split_once(": ") else {
+            continue;
+        };
+        if owner != "Other" {
+            display_types.push(DisplayType {
+                letter: letters.split('|').next_back().unwrap_or(letters).to_string(),
+                name: label.split('[').next().unwrap_or(label).trim().to_string(),
+            });
+        }
+    }
+    Some(MeterInfo { name, display_types })
+}
+
+/// Whether a USB device from a colorimeter maker is plugged in. Cheap enough to ask often.
+pub fn meter_plugged_in() -> bool {
+    // Datacolor, X-Rite and Calibrite, GretagMacbeth, Sequel Imaging.
+    const MAKERS: [&str; 4] = ["085c", "0765", "0971", "0670"];
+    std::fs::read_dir("/sys/bus/usb/devices")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("idVendor")).ok())
+        .any(|v| MAKERS.contains(&v.trim()))
+}
+
+/// Takes the display corrections out of the maker's installer, for this user.
+pub fn import_maker_data(installer: &std::path::Path) -> Result<(), String> {
+    let out = Command::new("oeminst")
+        .arg(installer)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not start Argyll's oeminst: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    Err(said
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("no message")
+        .trim()
+        .to_string())
+}
+
 pub struct SpotreadMeter {
     child: Child,
     stdin: ChildStdin,
@@ -167,5 +258,40 @@ mod tests {
         let begun = Instant::now();
         assert!(m.read().is_err());
         assert!(begun.elapsed() < Duration::from_secs(5));
+    }
+
+    const USAGE: &str = " -c listno            Set instrument port from the following list (default 1)\n    \
+        1 = '/dev/bus/usb/008/015 (Datacolor Spyder5)'\n    2 = '/dev/ttyS0'\n \
+        -y n|l                Spyder5: Generic Non-Refresh Display [Default,CB1]\n    \
+        r|c                Spyder5: Generic Refresh Display [CB2]\n    \
+        e                  Spyder5: LCD, White LED Backlight\n    \
+        l|c                Other: l = LCD, c = CRT\n \
+        -I illum             Set simulated instrument illumination: x\n";
+
+    #[test]
+    fn usage_names_the_meter_and_its_display_types() {
+        let m = parse_usage(USAGE).unwrap();
+        assert_eq!(m.name, "Datacolor Spyder5");
+        let types: Vec<_> = m
+            .display_types
+            .iter()
+            .map(|t| (t.letter.as_str(), t.name.as_str()))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("l", "Generic Non-Refresh Display"),
+                ("c", "Generic Refresh Display"),
+                ("e", "LCD, White LED Backlight")
+            ]
+        );
+        assert!(!m.needs_import());
+    }
+
+    #[test]
+    fn serial_ports_alone_are_not_a_meter_and_missing_data_is_noticed() {
+        assert_eq!(parse_usage("    1 = '/dev/ttyS0'\n -y c|l  Other: l = LCD\n"), None);
+        let bare = USAGE.replace("White LED", "Plain");
+        assert!(parse_usage(&bare).unwrap().needs_import());
     }
 }

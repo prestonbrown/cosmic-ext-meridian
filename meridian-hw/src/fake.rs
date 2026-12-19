@@ -1,0 +1,172 @@
+//! Simulated displays and a simulated meter, for tests and for running the app without
+//! hardware. Profiles are still built by Argyll.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use meridian_core::adjust::{Meter, MeterError};
+use meridian_core::color::{Chromaticity, Xyz};
+use meridian_core::ddc::MonitorControl;
+use meridian_core::sim::{SimMeter, SimPanel};
+
+use crate::patch::{PatchScreen, Scene};
+use crate::session::{DisplayPlan, Rig, Screen, Station};
+
+#[derive(Default)]
+struct Faults {
+    scenes_left: Cell<Option<usize>>,
+    cancel: RefCell<Arc<AtomicBool>>,
+    readings_left: Cell<Option<usize>>,
+}
+
+#[derive(Default)]
+pub struct FakeRig {
+    panels: Vec<(String, String, SimPanel)>,
+    without_control: RefCell<Vec<usize>>,
+    faults: Rc<Faults>,
+    /// How long each simulated reading takes.
+    pub reading_time: Duration,
+    /// Also cover this real output with the patches.
+    pub real_output: Option<String>,
+}
+
+impl FakeRig {
+    /// A wide-gamut display with an sRGB mode beside a standard one without.
+    pub fn two_displays() -> Self {
+        let standard = SimPanel::u4025qw();
+        standard.with(|m| {
+            m.fixed_looks.remove(&0x01);
+            m.preset = 0x0C;
+            m.gain_slot = None;
+            m.user_gains = BTreeMap::from([(0x0B, [100, 100, 100]), (0x0C, [100, 99, 100])]);
+            let p = |x, y, lum: f64| Chromaticity { x, y }.at_luminance(lum * 280.0);
+            m.primaries = [
+                p(0.640, 0.330, 0.2126),
+                p(0.300, 0.600, 0.7152),
+                p(0.150, 0.060, 0.0790),
+            ];
+        });
+        Self {
+            panels: vec![
+                ("SIM-WIDE".into(), "Wide-gamut display".into(), SimPanel::u4025qw()),
+                ("SIM-STANDARD".into(), "Standard display".into(), standard),
+            ],
+            ..Self::default()
+        }
+    }
+
+    pub fn displays(&self) -> Vec<DisplayPlan> {
+        self.panels
+            .iter()
+            .enumerate()
+            .map(|(i, (key, name, _))| DisplayPlan {
+                key: key.clone(),
+                name: name.clone(),
+                connector: format!("SIM-{}", i + 1),
+                meter_type: "e".into(),
+            })
+            .collect()
+    }
+
+    pub fn panel(&self, index: usize) -> &SimPanel {
+        &self.panels[index].2
+    }
+
+    pub fn remove_control(&self, index: usize) {
+        self.without_control.borrow_mut().push(index);
+    }
+
+    /// Cancels as the user would, once this many patches have been shown.
+    pub fn cancel_after_scenes(&self, scenes: Option<usize>, cancel: Arc<AtomicBool>) {
+        self.faults.scenes_left.set(scenes);
+        *self.faults.cancel.borrow_mut() = cancel;
+    }
+
+    /// Unplugs the meter after this many readings.
+    pub fn fail_meter_after(&self, readings: Option<usize>) {
+        self.faults.readings_left.set(readings);
+    }
+
+    fn find(&self, display: &DisplayPlan) -> Result<(usize, &SimPanel)> {
+        let at = self.panels.iter().position(|(key, ..)| *key == display.key);
+        let at = at.context("no such simulated display")?;
+        Ok((at, &self.panels[at].2))
+    }
+}
+
+impl Rig for FakeRig {
+    fn open(&mut self, display: &DisplayPlan) -> Result<Station> {
+        let panel = self.find(display)?.1.clone();
+        let cancel = self.faults.cancel.borrow().clone();
+        let real = self
+            .real_output
+            .as_ref()
+            .map(|o| PatchScreen::open(o, cancel))
+            .transpose()?;
+        Ok(Station {
+            control: self.control(display)?,
+            screen: Box::new(FakeScreen {
+                panel,
+                faults: self.faults.clone(),
+                real,
+            }),
+        })
+    }
+
+    fn control(&mut self, display: &DisplayPlan) -> Result<Option<Box<dyn MonitorControl>>> {
+        let (at, panel) = self.find(display)?;
+        if self.without_control.borrow().contains(&at) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(panel.control())))
+    }
+
+    fn meter(&mut self, display: &DisplayPlan) -> Result<Box<dyn Meter>> {
+        Ok(Box::new(FakeMeter {
+            meter: self.find(display)?.1.meter(),
+            faults: self.faults.clone(),
+            time: self.reading_time,
+        }))
+    }
+}
+
+struct FakeScreen {
+    panel: SimPanel,
+    faults: Rc<Faults>,
+    real: Option<PatchScreen>,
+}
+
+impl Screen for FakeScreen {
+    fn show(&mut self, scene: Scene) -> Result<()> {
+        self.panel.with(|m| m.patch = scene.rgb);
+        match self.faults.scenes_left.get() {
+            Some(0) => self.faults.cancel.borrow().store(true, Ordering::Relaxed),
+            Some(n) => self.faults.scenes_left.set(Some(n - 1)),
+            None => {}
+        }
+        self.real.as_ref().map_or(Ok(()), |r| r.show(scene))
+    }
+}
+
+struct FakeMeter {
+    meter: SimMeter,
+    faults: Rc<Faults>,
+    time: Duration,
+}
+
+impl Meter for FakeMeter {
+    fn read(&mut self) -> Result<Xyz, MeterError> {
+        std::thread::sleep(self.time);
+        match self.faults.readings_left.get() {
+            Some(0) => return Err(MeterError::Failed("the meter was unplugged".into())),
+            Some(n) => self.faults.readings_left.set(Some(n - 1)),
+            None => {}
+        }
+        self.meter.read()
+    }
+}

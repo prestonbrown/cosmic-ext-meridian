@@ -10,12 +10,15 @@
     <p>Meridian measures displays with a colorimeter, sets their brightness and white point, and builds a color profile for each.</p>
     <ul>
       <li>Goals for vivid color, accurate color, photo editing and print matching</li>
-      <li>Matches the brightness and white of several displays</li>
+      <li>Matches the brightness and white of several displays, with a meter or by eye</li>
+      <li>Saves monitor settings under a name, to switch between</li>
       <li>Adjusts the monitor's own settings, and can put them back</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.prestonbrown.Meridian.desktop</launchable>
-  <url type="homepage">https://github.com/prestonbrown/meridian</url>
+  <url type="homepage">https://kuiperbelt.dev</url>
+  <url type="vcs-browser">https://github.com/prestonbrown/cosmic-ext-meridian</url>
+  <url type="bugtracker">https://github.com/prestonbrown/cosmic-ext-meridian/issues</url>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.1.0" date="2026-12-18"/></releases>
+  <releases><release version="0.1.0" date="2026-12-19"/></releases>
 </component>

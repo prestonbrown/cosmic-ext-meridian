@@ -37,6 +37,10 @@ use settings::{PATCH_COUNTS, Settings, WHITES};
 const WARM_UP: Duration = Duration::from_secs(15 * 60);
 
 fn main() -> cosmic::iced::Result {
+    if std::env::args().any(|a| a == "--version") {
+        println!("meridian {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let flags = Flags {
         demo: std::env::args().any(|a| a == "--demo"),
     };

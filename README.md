@@ -2,9 +2,11 @@
 
 # Meridian
 
-Meridian calibrates displays on the COSMIC desktop. It measures each display with a colorimeter, sets the monitor's brightness and white point, and builds an ICC profile. It can also make several displays match.
+Meridian calibrates displays on the COSMIC™ desktop. It measures each display with a colorimeter, sets the monitor's brightness and white point, and builds an ICC profile. It can also make several displays match.
 
 ![Main window](docs/screenshots/home.png)
+
+This is an early version (0.1.0). It has been used with one meter, a Spyder 5, and two Dell monitors.
 
 ## What you need
 
@@ -66,7 +68,7 @@ On a display Meridian cannot control, you change the settings yourself, and they
 
 ### Debian, Ubuntu, Pop!_OS
 
-Needs Ubuntu 24.04 or newer.
+Download the `.deb` from the [releases page](https://github.com/prestonbrown/cosmic-ext-meridian/releases). It needs Ubuntu 24.04 or newer, or Debian 13.
 
 ```sh
 sudo apt install ./cosmic-ext-meridian_*_amd64.deb
@@ -74,7 +76,7 @@ sudo apt install ./cosmic-ext-meridian_*_amd64.deb
 
 ### Flatpak
 
-The manifest is in `packaging/flatpak`. It includes the ArgyllCMS tools.
+There is no ready-made Flatpak yet. The manifest is in `packaging/flatpak` and includes the ArgyllCMS tools.
 
 A Flatpak cannot give itself access to the hardware. On the host, install the `ddcutil` and `argyll` packages, or copy `packaging/60-meridian-i2c.rules` to `/etc/udev/rules.d/`, load the `i2c-dev` module, and install ArgyllCMS's `55-Argyll.rules`.
 
@@ -104,4 +106,6 @@ The Spyder 4 and 5 need display data from Datacolor's own installer. If it is mi
 
 ## License
 
-GPL-3.0-or-later. The ArgyllCMS tools are separate programs under their own license, the AGPL 3.
+GPL-3.0-or-later. The ArgyllCMS tools are separate programs under their own license, the AGPL 3. `THIRD-PARTY-LICENSES.md` lists the Rust crates.
+
+COSMIC is a trademark of System76, Inc. Meridian is an independent project and is not affiliated with or endorsed by System76.

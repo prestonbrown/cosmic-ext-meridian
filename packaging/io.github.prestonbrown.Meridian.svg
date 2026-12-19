@@ -1,17 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="day" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffd27a"/>
-      <stop offset="0.5" stop-color="#f2765a"/>
-      <stop offset="1" stop-color="#8d4fd0"/>
-    </linearGradient>
-    <clipPath id="disc"><circle cx="64" cy="64" r="40"/></clipPath>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3467c8"/><stop offset="1" stop-color="#152a66"/></linearGradient>
+    <radialGradient id="glow" cx="64" cy="56" r="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffc978" stop-opacity=".3"/><stop offset="1" stop-color="#ffc978" stop-opacity="0"/></radialGradient>
+    <clipPath id="clip"><rect x="6" y="6" width="116" height="116" rx="28"/></clipPath>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="26" fill="#1c2230"/>
-  <g clip-path="url(#disc)">
-    <rect x="24" y="24" width="80" height="80" fill="#39435c"/>
-    <path d="M64 24a40 40 0 0 1 0 80c14-11 22-25 22-40s-8-29-22-40z" fill="url(#day)" opacity="0.55"/>
-    <path d="M64 24c14 11 22 25 22 40s-8 29-22 40z" fill="url(#day)"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#tile)"/>
+  <g clip-path="url(#clip)">
+    <rect x="6" y="6" width="116" height="116" fill="url(#glow)"/>
+    <ellipse cx="64" cy="64" rx="66" ry="25" transform="rotate(-24 64 64)" fill="none" stroke="#f4f7fd" stroke-opacity=".3" stroke-width="2.5"/>
   </g>
-  <path d="M64 16v96" stroke="#f5f7fb" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="101.5" cy="28.8" r="5.5" fill="#ffc978"/>
+  <path d="M54 88H74L77 102H51Z" fill="#c3cee6" stroke="#16213f" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M44 103H84" stroke="#16213f" stroke-width="11" stroke-linecap="round"/>
+  <path d="M44 103H84" stroke="#f4f7fd" stroke-width="6" stroke-linecap="round"/>
+  <rect x="23" y="29" width="82" height="60" rx="9" fill="#16213f"/>
+  <path d="M34 35H64V83H34A5 5 0 0 1 29 78V40A5 5 0 0 1 34 35Z" fill="#f4f7fd"/>
+  <path d="M64 35H94A5 5 0 0 1 99 40V78A5 5 0 0 1 94 83H64Z" fill="#c3cee6"/>
+  <path d="M64 42A17 17 0 0 0 64 76Z" fill="#16213f"/>
+  <path d="M64 42A17 17 0 0 1 64 76Z" fill="#ffc978"/>
 </svg>

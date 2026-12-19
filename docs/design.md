@@ -1,7 +1,6 @@
 # Meridian: display calibration for COSMIC
 
-Status: design, agreed in brainstorming on 2026-12-18. Phase 1 is the build target; phase 2
-is a stretch goal.
+Phase 1 is what the app does now. Phase 2 is a later goal.
 
 ## Intent
 
@@ -17,19 +16,18 @@ Two kinds of user:
 - **Photo editing and print matching.** Accurate profiles, D50 or D65 targets, verification
   numbers.
 
-It is a public app, shipped as a Flatpak and a `.deb`.
+It ships as a `.deb`. A Flatpak can be built from `packaging/flatpak`.
 
 ### Why it needs to exist
 
-DisplayCAL is the only full GUI for ArgyllCMS on Linux. Its UI is dated, busy and slow: a
-wall of settings up front, and default measurement runs that take close to an hour.
+DisplayCAL is the full GUI for ArgyllCMS on Linux. It offers every setting up front, and its
+default measurement runs are long. Meridian does less, with fewer decisions and shorter runs.
 
 COSMIC itself cannot apply calibration. cosmic-comp has no ICC support and no
 `wp_color_management_v1` ([cosmic-epoch#411](https://github.com/pop-os/cosmic-epoch/issues/411),
 [cosmic-comp#1384](https://github.com/pop-os/cosmic-comp/issues/1384)), so DisplayCAL on
 COSMIC builds a profile that only color-managed apps use and loads no calibration curves.
-Pop!_OS does not accept AI-developed code into core features, so fixing that upstream is
-not an option; phase 2 is a patched compositor we carry ourselves.
+Phase 2 is a separately carried compositor that does.
 
 ## Goals
 
@@ -48,16 +46,15 @@ not an option; phase 2 is a patched compositor we carry ourselves.
 - Writing our own colorimeter drivers or profiling engine. Argyll does both.
 - Printer and scanner profiling.
 - HDR calibration.
-- Upstreaming anything into pop-os repositories.
 
 ## Anti-goals (it fails even if it works)
 
-- A settings page that looks like DisplayCAL's.
+- A main page full of settings.
 - Leaving a monitor in a changed preset, gain or brightness that the user did not accept.
 - Promising desktop-wide correction that the compositor is not applying. The UI says what
   is and is not in effect.
 
-## What was verified on real hardware (2026-12-18 and 2026-12-19, thelio)
+## What was verified on real hardware (2026-12-18 and 2026-12-19)
 
 - Argyll 3.3.0 (`apt install argyll`) sees the Spyder 5 at `/dev/bus/usb/...` without root:
   the device node carries a logged-in-user ACL (`crw-rw----+ root colord`).

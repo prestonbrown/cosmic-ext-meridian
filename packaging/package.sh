@@ -22,6 +22,8 @@ install -Dm644 packaging/60-meridian-i2c.rules "$stage/usr/lib/udev/rules.d/60-m
 install -Dm644 packaging/meridian-modules.conf "$stage/usr/lib/modules-load.d/meridian.conf"
 install -Dm644 README.md "$stage/usr/share/doc/cosmic-ext-meridian/README.md"
 install -Dm644 LICENSE "$stage/usr/share/doc/cosmic-ext-meridian/copyright"
+gzip -9n < THIRD-PARTY-LICENSES.md > "$stage/usr/share/doc/cosmic-ext-meridian/THIRD-PARTY-LICENSES.md.gz"
+chmod 644 "$stage/usr/share/doc/cosmic-ext-meridian/THIRD-PARTY-LICENSES.md.gz"
 install -Dm755 packaging/postinst "$stage/DEBIAN/postinst"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: cosmic-ext-meridian
@@ -30,9 +32,9 @@ Section: graphics
 Priority: optional
 Architecture: amd64
 Depends: libc6 (>= $glibc), libxkbcommon0, libwayland-client0, argyll, xdg-utils
-Maintainer: Preston Brown <pbrown@brown-house.net>
-Homepage: https://github.com/prestonbrown/meridian
-Description: Display calibration for the COSMIC desktop
+Maintainer: Preston Brown <7024735+prestonbrown@users.noreply.github.com>
+Homepage: https://github.com/prestonbrown/cosmic-ext-meridian
+Description: Display calibration for the COSMIC desktop environment
  Meridian measures displays with a colorimeter, sets their brightness and white
  point over DDC/CI, and builds an ICC profile for each. It can match several
  displays to one another.

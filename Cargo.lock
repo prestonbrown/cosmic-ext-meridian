@@ -3444,6 +3444,7 @@ dependencies = [
  "ctrlc",
  "ddc",
  "ddc-i2c",
+ "drm",
  "meridian-core",
  "rustix 1.1.6",
  "serde",

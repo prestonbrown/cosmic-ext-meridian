@@ -249,6 +249,22 @@ stops, puts the settings back and says why.
   brightness toward the target luminance, stopping within a tolerance or after a step
   limit.
 
+### Guards during a run
+
+- Before any monitor write, including restoring an interrupted run's settings, the gamma
+  table of each measured output is read. A table that is not the identity (within 256 of the
+  exact ramp, which covers the kernel's `i << 8`) stops the run with the name of the display
+  and "turn it off to measure": a tint from Night Light or another color tool changes the
+  light the meter sees. It is checked again before each batch of patches.
+- The table is read, never written, and without DRM master: the CRTC's `GAMMA_LUT` blob,
+  or the legacy table where a driver has none. The output is found by connector name:
+  `/sys/class/drm/cardN-<name>` gives the card and the DRM connector id, and the connector's
+  encoder gives the CRTC. The name is the compositor's output name, so two monitors with the
+  same EDID stay apart. A table that cannot be read gives a notice, and the run goes on.
+- Brightness is read before each batch of patches. If it differs from the last value
+  Meridian set or read, the run stops and restores the settings, saying the brightness keys
+  or a brightness applet likely changed it.
+
 ### Profiles
 
 - Phase 1 profiles contain no calibration curves (no `vcgt`), because nothing loads them.
@@ -289,6 +305,17 @@ profile assignment (EDID id → profile path, whether curves should be loaded) t
 cosmic-config entry. A stock compositor ignores it; a patched one applies it. Meridian
 detects the patched compositor and changes the status line accordingly. The details of
 detection and of gamut conversion (CRTC color matrix vs. shader) get designed then.
+
+Two decisions for that seam, not yet built:
+
+- The entry does not live under Meridian's own app id, so that Night Light and a
+  compositor can read it without depending on Meridian. Planned id
+  `io.github.cosmic_ext.DisplayCalibration`, key `outputs`, value `{ profile, load_curves }`
+  per output, with the EDID id in the same form as `$XDG_DATA_HOME/meridian/<edid-id>/`.
+  It is written only when a profile with curves is kept.
+- Meridian never writes the gamma table. If curves are needed before phase 2, they go
+  through that entry and whichever single program reads it (Night Light composed with the
+  base curve, or the patched compositor). Two writers of one table always fight.
 
 ## Testing
 

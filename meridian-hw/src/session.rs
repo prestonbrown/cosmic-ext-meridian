@@ -23,6 +23,7 @@ use crate::patch::{Desk, Scene};
 use crate::progress::{Later, Pace, Progress, Work};
 use crate::spotread::Ask;
 use crate::store::{Accuracy, Checked, Kind, Pair, Record};
+use crate::tint::{self, Ramps, Tint};
 use crate::{recovery, store};
 
 /// The MCCS color preset for sRGB.
@@ -49,6 +50,8 @@ pub trait Rig {
     fn control(&mut self, display: &DisplayPlan) -> Result<Option<Box<dyn MonitorControl>>>;
     /// Calls `ask` when the meter must be set up to find its zero first.
     fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>>;
+    /// Where the gamma table this display is showing can be read.
+    fn ramps(&mut self, display: &DisplayPlan) -> Box<dyn Ramps>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +176,8 @@ pub enum Event {
         /// Of the whole run.
         progress: Progress,
     },
+    /// Something the user should know that does not stop the run.
+    Notice(String),
     /// Everything is measured. Waiting for `Keep` or `Undo`.
     Review(Vec<(usize, Record)>),
 }
@@ -222,6 +227,10 @@ struct Session<'a> {
     /// Displays still to come after the current one.
     queued: usize,
     pace: Pace,
+    /// Where each display's gamma table is read, by plan index.
+    ramps: Vec<Box<dyn Ramps>>,
+    /// Each display's brightness as Meridian last set or read it, by plan index.
+    brightness: BTreeMap<usize, u16>,
 }
 
 /// Seconds each stage takes with a Spyder 5. `Pace` corrects the readings as it learns.
@@ -239,6 +248,8 @@ mod usual {
 /// ended by choice, by cancel or by an error. An error about settings that could not be put
 /// back comes before any other, and leaves the saved snapshot for the next start.
 pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
+    // Before anything is written to a monitor, including putting back an earlier run's settings.
+    let ramps = untinted(plan, rig, ch)?;
     restore_leftovers(rig, &plan.displays, &plan.dirs.recovery)?;
     let work = plan.dirs.data.join(format!("work-{}", std::process::id()));
     let mut snapshots = Vec::new();
@@ -258,12 +269,30 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
         before: BTreeMap::new(),
         queued: 0,
         pace: Pace::default(),
+        ramps,
+        brightness: BTreeMap::new(),
     };
     let result = session
         .displays(rig, &work, &mut snapshots)
         .and_then(|done| session.review(done));
     let _ = fs::remove_dir_all(&work);
     finish(result, rig, &plan.displays, &snapshots, &plan.dirs.recovery, &ch.cancel)
+}
+
+/// Reads every display's gamma table and refuses to go on when one is tinted. A table that
+/// cannot be read is reported and does not stop the run.
+fn untinted(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Vec<Box<dyn Ramps>>> {
+    let mut all: Vec<Box<dyn Ramps>> = plan.displays.iter().map(|d| rig.ramps(d)).collect();
+    for (display, ramps) in plan.displays.iter().zip(&mut all) {
+        match tint::check(ramps.as_mut(), &display.name) {
+            Tint::Clear => {}
+            Tint::Tinted(text) => bail!(text),
+            Tint::Unknown(text) => {
+                ch.events.send(Event::Notice(text)).context("the window closed")?;
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// Restores what an interrupted run left changed. Capturing it as it is now would replace the
@@ -363,7 +392,7 @@ pub fn put_back(rig: &mut dyn Rig, display: &DisplayPlan, snapshot: &Snapshot, d
     Ok(())
 }
 
-pub(crate) fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -512,6 +541,35 @@ impl Session<'_> {
         Ok(progress)
     }
 
+    /// Run before each batch of patches: stops when a color tool has tinted the display since
+    /// the last look, or when something other than Meridian changed its brightness.
+    fn guard(&mut self, station: &mut Station) -> Result<()> {
+        let index = self.current;
+        let name = &self.plan.displays[index].name;
+        if let Tint::Tinted(text) = tint::check(self.ramps[index].as_mut(), name) {
+            bail!(text);
+        }
+        if let Some(Ok(now)) = station.control.as_mut().map(|c| c.get(Vcp::Brightness)) {
+            match self.brightness.insert(index, now) {
+                Some(was) if was != now => bail!(
+                    "The brightness of {name} changed from {was} to {now} during the run. {}",
+                    "The brightness keys or a brightness applet most likely did it. Leave them alone while measuring."
+                ),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the brightness Meridian just set as the one to hold.
+    fn hold_brightness(&mut self, station: &mut Station) {
+        let now = station.control.as_mut().map(|c| c.get(Vcp::Brightness));
+        match now {
+            Some(Ok(now)) => drop(self.brightness.insert(self.current, now)),
+            _ => drop(self.brightness.remove(&self.current)),
+        }
+    }
+
     fn scene(&self, rgb: [u8; 3], title: &str, detail: &str) -> Scene {
         Scene {
             rgb,
@@ -549,6 +607,7 @@ impl Session<'_> {
                 continue;
             }
             let (white, max, aim) = self.adjust(index, &mut station, &mut meter, target, snapshots)?;
+            self.hold_brightness(&mut station);
             self.reached.insert(display.key.clone(), white);
             // How much brighter than the others this one must read to look like them.
             let brighter = aim.luminance / target.luminance;
@@ -804,6 +863,7 @@ impl Session<'_> {
         title: &str,
         step: impl Fn(usize, usize, [u8; 3]) -> Step,
     ) -> Result<Vec<Sample>> {
+        self.guard(station)?;
         let total = patches.len();
         let mut samples = Vec::with_capacity(total);
         for (done, &rgb) in patches.iter().enumerate() {
@@ -1097,7 +1157,7 @@ mod tests {
                         }
                     }
                     Event::Review(_) => drop(answers.send(answer)),
-                    Event::Step { .. } => {}
+                    Event::Step { .. } | Event::Notice(_) => {}
                 }
                 seen.push(event);
             }
@@ -1454,7 +1514,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 Event::Step { progress, .. } => Some(*progress),
-                Event::Review(_) => None,
+                Event::Review(_) | Event::Notice(_) => None,
             })
             .collect();
         let shown: Vec<f32> = reports.iter().map(|p| p.fraction(p.begun())).collect();
@@ -1541,6 +1601,107 @@ mod tests {
         });
         let drifted = play(rig, again, Command::Keep, None);
         assert!(verdict(&drifted).1 > 0.01, "{:?}", verdict(&drifted));
+    }
+
+    /// Blue cut to 40% and green to 75% on 256 entries, about what 3000 K does.
+    fn warm_ramp() -> crate::tint::Ramp {
+        let [r, g, b] = crate::tint::straight(256);
+        [
+            r,
+            g.iter().map(|&v| v / 4 * 3).collect(),
+            b.iter().map(|&v| v / 5 * 2).collect(),
+        ]
+    }
+
+    #[test]
+    fn a_tinted_display_stops_the_run_before_anything_is_written() {
+        let rig = FakeRig::two_displays();
+        rig.tint(1, warm_ramp());
+        let before = (rig.panel(0).with(|m| m.state()), rig.panel(1).with(|m| m.state()));
+        let p = plan(&rig, Goal::Vivid, dirs("tinted"));
+        let run = play(rig, p, Command::Keep, None);
+        let text = format!("{:#}", run.result.as_ref().unwrap_err());
+        assert_eq!(
+            text,
+            "Standard display is tinted by Night Light or another color tool. Turn it off to measure."
+        );
+        assert_eq!(run.rig.times_covered(), 0);
+        assert!(
+            !run.dirs.recovery.exists(),
+            "a snapshot means a monitor write was prepared"
+        );
+        assert_eq!(
+            before,
+            (
+                run.rig.panel(0).with(|m| m.state()),
+                run.rig.panel(1).with(|m| m.state())
+            )
+        );
+        assert!(run.events.is_empty());
+    }
+
+    #[test]
+    fn an_identity_table_lets_the_run_through() {
+        let rig = FakeRig::two_displays();
+        rig.tint(0, crate::tint::straight(1024));
+        let p = plan(&rig, Goal::Vivid, dirs("clear"));
+        let run = play(rig, p, Command::Keep, None);
+        assert_eq!(run.result.as_ref().unwrap(), &Ending::Kept);
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_warns_and_the_run_goes_on() {
+        let rig = FakeRig::two_displays();
+        rig.hide_ramp(0);
+        let p = plan(&rig, Goal::Vivid, dirs("hidden"));
+        let run = play(rig, p, Command::Keep, None);
+        assert_eq!(run.result.as_ref().unwrap(), &Ending::Kept);
+        let notices: Vec<&String> = run
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Notice(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].starts_with("Could not check whether Wide-gamut display is tinted"));
+    }
+
+    #[test]
+    fn a_tint_turned_on_between_batches_stops_the_run_and_puts_settings_back() {
+        let rig = FakeRig::two_displays();
+        let before = rig.panel(0).with(|m| m.state());
+        // Turned on while the first batch of patches is shown.
+        rig.tint_after_scenes(5, 0, warm_ramp());
+        let p = plan(&rig, Goal::Vivid, dirs("later-tint"));
+        let run = play(rig, p, Command::Keep, None);
+        let text = format!("{:#}", run.result.as_ref().unwrap_err());
+        assert!(text.starts_with("Wide-gamut display is tinted"), "{text}");
+        assert_eq!(before, run.rig.panel(0).with(|m| m.state()));
+    }
+
+    #[test]
+    fn brightness_changed_by_another_tool_mid_run_ends_it_with_settings_back() {
+        let rig = FakeRig::two_displays();
+        let before = rig.panel(0).with(|m| m.state());
+        // Shortly into the first batch of patches, as a brightness key would.
+        rig.change_brightness_after_scenes(5, 40);
+        let p = plan(&rig, Goal::Vivid, dirs("bright"));
+        let run = play(rig, p, Command::Keep, None);
+        let text = format!("{:#}", run.result.as_ref().unwrap_err());
+        assert!(
+            text.starts_with("The brightness of Wide-gamut display changed from "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(concat!(
+                "to 40 during the run. ",
+                "The brightness keys or a brightness applet most likely did it. Leave them alone while measuring."
+            )),
+            "{text}"
+        );
+        assert_eq!(before, run.rig.panel(0).with(|m| m.state()), "settings are back");
     }
 
     #[test]

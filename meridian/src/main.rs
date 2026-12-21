@@ -421,6 +421,7 @@ impl App {
                     };
                 }
                 Event::Step { .. } => {}
+                Event::Notice(text) => eprintln!("[{}] meridian: {text}", meridian_hw::session::now()),
                 Event::Review(records) => {
                     let name = |i: usize| self.working_on.get(i).map_or(String::new(), |d| d.name.clone());
                     let shown: Vec<_> = records.into_iter().map(|(i, r)| (name(i), r)).collect();

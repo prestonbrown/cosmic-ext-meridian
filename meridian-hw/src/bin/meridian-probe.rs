@@ -239,6 +239,7 @@ fn calibrate(plan: Plan, keep: bool, cancel: Arc<AtomicBool>) -> Result<()> {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
+                Event::Notice(text) => println!("{at:6.1} s  {text}"),
                 Event::Review(records) => {
                     let _ = answers.send(if keep { Command::Keep } else { Command::Undo });
                     for (display, r) in records {

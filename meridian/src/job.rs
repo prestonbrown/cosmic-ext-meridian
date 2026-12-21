@@ -18,6 +18,7 @@ use meridian_hw::hardware::HardwareRig;
 use meridian_hw::session::{Channels, Command, Dirs, DisplayPlan, Ending, Event, Plan, Rig, Station, put_back, run};
 use meridian_hw::setup::{self, Setup, States};
 use meridian_hw::spotread::Ask;
+use meridian_hw::tint::Ramps;
 use meridian_hw::{monitor, patch, recovery};
 
 /// A running session. Dropping it cancels, and returns once every monitor is put back.
@@ -180,6 +181,10 @@ impl Rig for DemoRig {
 
     fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>> {
         self.fake.meter(display, ask)
+    }
+
+    fn ramps(&mut self, display: &DisplayPlan) -> Box<dyn Ramps> {
+        self.fake.ramps(display)
     }
 }
 

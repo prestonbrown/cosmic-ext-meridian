@@ -11,6 +11,7 @@ use crate::monitor::{Display, displays};
 use crate::patch::{PatchScreen, Scene};
 use crate::session::{DisplayPlan, Rig, Screen, Station};
 use crate::spotread::{Ask, SpotreadMeter};
+use crate::tint::{DrmRamps, Ramps};
 
 /// White LED, the most common backlight.
 pub const DEFAULT_METER_TYPE: &str = "e";
@@ -54,6 +55,12 @@ impl Rig for HardwareRig {
             .find(|d| d.id.key() == display.identity && d.connector == display.connector)
             .with_context(|| format!("{} is not connected", display.name))?;
         Ok(found.control.map(|c| Box::new(c) as Box<dyn MonitorControl>))
+    }
+
+    fn ramps(&mut self, display: &DisplayPlan) -> Box<dyn Ramps> {
+        Box::new(DrmRamps {
+            connector: display.connector.clone(),
+        })
     }
 
     fn meter(&mut self, display: &DisplayPlan, ask: Ask<'_>) -> Result<Box<dyn Meter>> {

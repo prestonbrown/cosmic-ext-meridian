@@ -13,6 +13,7 @@ pub mod session;
 pub mod setup;
 pub mod spotread;
 pub mod store;
+pub mod tint;
 pub mod window;
 
 /// What the app's windows are called to the desktop.

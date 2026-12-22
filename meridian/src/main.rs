@@ -1136,7 +1136,9 @@ impl App {
                 } else {
                     widget::text::body(name)
                 };
+                // The default class puts a filled shape behind the picture.
                 let card = widget::button::custom_image_button(picture, None)
+                    .class(theme::Button::Image)
                     .selected(chosen)
                     .on_press(Message::Goal(i))
                     .width(Length::Fill);

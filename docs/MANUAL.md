@@ -203,7 +203,7 @@ A setup is how all displays are set, under a name: for example one for day and o
 - **Save**: set the monitors as you like, type a name under **Setups** and press **Save**. An existing name
   shows **Replace**.
 - **Use**: changes every connected display the setup knows. If one refuses, the others are put back.
-- The trash button deletes a setup at once, without asking.
+- The trash button deletes a setup after asking. A deleted setup cannot be brought back.
 
 Displays that cannot be read over DDC/CI are left out. Identical monitors without a serial number are told apart
 by the port they are on, so keep each on its port.

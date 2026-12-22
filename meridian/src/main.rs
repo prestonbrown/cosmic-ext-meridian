@@ -122,7 +122,9 @@ enum Message {
     SetupRead(String, States),
     UseSetup(usize),
     SetupUsed(Result<(), String>),
-    RemoveSetup(usize),
+    AskRemoveSetup(usize),
+    /// The answer to the question about `removing`.
+    RemoveSetup(bool),
 }
 
 enum Page {
@@ -149,6 +151,8 @@ struct Found {
 
 struct App {
     core: Core,
+    /// The setup the user is being asked about before it is deleted.
+    removing: Option<String>,
     about: cosmic::widget::about::About,
     demo: bool,
     dirs: Option<Dirs>,
@@ -552,6 +556,7 @@ impl cosmic::Application for App {
             stale: false,
             seen_alike: false,
             setups: Vec::new(),
+            removing: None,
             setup_name: String::new(),
             switching: false,
             asked_for_meter: None,
@@ -594,6 +599,9 @@ impl cosmic::Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
+        if self.removing.take().is_some() {
+            return Task::none();
+        }
         if self.core.show_context() {
             return self.update(Message::About);
         }
@@ -909,9 +917,10 @@ impl cosmic::Application for App {
                 self.notice = result.err().map(|e| format!("The setup could not be used: {e}"));
                 self.look_for_left_changed();
             }
-            Message::RemoveSetup(index) => {
-                if let (Some(setup), Some(dirs)) = (self.setups.get(index), &self.dirs) {
-                    let left = setup::remove(&dirs.data, &setup.name);
+            Message::AskRemoveSetup(index) => self.removing = self.setups.get(index).map(|s| s.name.clone()),
+            Message::RemoveSetup(yes) => {
+                if let (Some(name), true, Some(dirs)) = (self.removing.take(), yes, &self.dirs) {
+                    let left = setup::remove(&dirs.data, &name);
                     self.change_setups(left);
                 }
             }
@@ -924,6 +933,21 @@ impl cosmic::Application for App {
             }
         }
         Task::none()
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        let name = self.removing.as_ref()?;
+        let body = if name == setup::BEFORE {
+            "It holds how your displays were set before Meridian changed them. You cannot get it back."
+        } else {
+            "You cannot get it back. The displays stay as they are."
+        };
+        let dialog = widget::dialog()
+            .title(format!("Delete “{name}”?"))
+            .body(body)
+            .primary_action(widget::button::destructive("Delete").on_press(Message::RemoveSetup(true)))
+            .secondary_action(widget::button::standard("Cancel").on_press(Message::RemoveSetup(false)));
+        Some(keys::space_presses(dialog))
     }
 
     fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
@@ -1277,7 +1301,7 @@ impl App {
             };
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"));
             let remove = widget::tooltip(
-                remove.on_press_maybe(idle.then_some(Message::RemoveSetup(i))),
+                remove.on_press_maybe(idle.then_some(Message::AskRemoveSetup(i))),
                 widget::text::body("Delete this setup"),
                 widget::tooltip::Position::Top,
             );

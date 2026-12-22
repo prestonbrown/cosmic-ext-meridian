@@ -79,13 +79,17 @@ pub fn save(dir: &Path, display: &DisplayPlan, snapshot: &Snapshot) -> io::Resul
         twins: display.twins.clone(),
         snapshot: snapshot.clone(),
     };
-    let path = file(dir, display);
+    write_to_disk(&file(dir, display), &serde_json::to_vec_pretty(&saved)?)
+}
+
+/// Replaces a file as a whole, and returns once it would survive a power cut.
+pub(crate) fn write_to_disk(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let partial = path.with_extension("partial");
     let mut f = File::create(&partial)?;
-    f.write_all(&serde_json::to_vec_pretty(&saved)?)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
-    fs::rename(&partial, &path)?;
-    File::open(dir)?.sync_all()
+    fs::rename(&partial, path)?;
+    path.parent().map_or(Ok(()), |dir| File::open(dir)?.sync_all())
 }
 
 /// The snapshot left by a run that did not finish. A file that cannot be read, or whose

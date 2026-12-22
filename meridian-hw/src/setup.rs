@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use meridian_core::ddc::{PanelState, Snapshot};
 use serde::{Deserialize, Serialize};
 
+use crate::recovery::write_to_disk;
 use crate::session::{self, Dirs, DisplayPlan, Ending, Rig, keep_safe, now, restore_leftovers};
 
 /// Monitor settings by display key.
@@ -77,32 +78,37 @@ pub fn remove(data: &Path, name: &str) -> io::Result<Vec<Setup>> {
 
 fn save(data: &Path, all: Vec<Setup>) -> io::Result<Vec<Setup>> {
     fs::create_dir_all(data)?;
-    let partial = file(data).with_extension("partial");
-    fs::write(&partial, serde_json::to_vec_pretty(&all)?)?;
-    fs::rename(partial, file(data))?;
+    write_to_disk(&file(data), &serde_json::to_vec_pretty(&all)?)?;
     Ok(all)
 }
 
 /// The setup that leads back to how the displays were before Meridian first changed them.
 pub const BEFORE: &str = "Before calibration";
 
-/// Saves how the displays are set as [`BEFORE`], unless there is a setup of that name. Returns
-/// what to tell the user when it cannot be saved.
+/// Adds how each display is set to [`BEFORE`], unless that setup has the display already.
+/// Returns what to tell the user when it cannot be saved.
 pub fn keep_before(rig: &mut dyn Rig, displays: &[DisplayPlan], data: &Path) -> Option<String> {
-    let not_saved = |why: String| Some(format!("No “{BEFORE}” setup was saved: {why}."));
-    match load(data) {
-        Ok(all) if all.iter().any(|s| s.name == BEFORE) => return None,
-        Ok(_) => {}
-        Err(e) => return not_saved(format!("your setups cannot be read ({e})")),
-    }
-    let states = read(rig, displays);
-    let silent = displays.iter().filter(|d| !states.contains_key(&d.key));
+    let all = match load(data) {
+        Ok(all) => all,
+        Err(e) => return Some(format!("“{BEFORE}” was not saved: your setups cannot be read ({e}).")),
+    };
+    let kept = all.iter().find(|s| s.name == BEFORE).map(|s| &s.displays);
+    let missing = displays.iter().filter(|d| kept.is_none_or(|k| !k.contains_key(&d.key)));
+    let missing: Vec<DisplayPlan> = missing.cloned().collect();
+    let states = read(rig, &missing);
+    let silent = missing.iter().filter(|d| !states.contains_key(&d.key));
     let silent: Vec<String> = silent.map(DisplayPlan::sized_name).collect();
-    if !silent.is_empty() {
-        return not_saved(format!("{} could not be read", silent.join(" and ")));
+    if !states.is_empty()
+        && let Err(e) = add(data, Setup::new(BEFORE, states))
+    {
+        return Some(format!("“{BEFORE}” was not saved: {e}."));
     }
-    let added = add(data, Setup::new(BEFORE, states));
-    added.err().and_then(|e| not_saved(e.to_string()))
+    (!silent.is_empty()).then(|| {
+        format!(
+            "The settings of the {} could not be read, so they are not in “{BEFORE}”.",
+            silent.join(" and the ")
+        )
+    })
 }
 
 /// How the displays are set now. Those that cannot tell are left out.
@@ -236,15 +242,37 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_from_before_that_cannot_be_saved_says_why() {
+    fn a_display_first_calibrated_later_joins_the_setup_from_before() {
+        let mut rig = FakeRig::two_displays();
+        let displays = rig.displays();
+        let dirs = dirs("before-later");
+        let first = [0, 1].map(|i| PanelState::read(&mut rig.panel(i).control()).unwrap());
+        assert_eq!(keep_before(&mut rig, &displays[..1], &dirs.data), None);
+        rig.panel(0).with(|m| m.brightness = 7);
+        assert_eq!(keep_before(&mut rig, &displays, &dirs.data), None);
+        rig.panel(1).with(|m| m.brightness = 8);
+        let all = load(&dirs.data).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!([0, 1].map(|i| all[0].displays[&displays[i].key]), first);
+        apply(&all[0], &mut rig, &displays, &dirs).unwrap();
+        let now = [0, 1].map(|i| PanelState::read(&mut rig.panel(i).control()).unwrap());
+        assert_eq!(now, first);
+        clean(&dirs, &displays);
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_read_is_named_and_the_other_is_saved() {
         let mut rig = FakeRig::two_displays();
         let displays = rig.displays();
         let dirs = dirs("before-silent");
         rig.remove_control(1);
         let said = keep_before(&mut rig, &displays, &dirs.data).unwrap();
-        assert!(said.contains(&displays[1].name) && !said.contains('\n'), "{said}");
-        assert!(load(&dirs.data).unwrap().is_empty());
-        fs::create_dir_all(&dirs.data).unwrap();
+        assert!(
+            said.contains(&displays[1].name) && !said.contains(&displays[0].name),
+            "{said}"
+        );
+        let all = load(&dirs.data).unwrap();
+        assert_eq!(all[0].displays.keys().collect::<Vec<_>>(), [&displays[0].key]);
         fs::write(file(&dirs.data), "[").unwrap();
         assert!(keep_before(&mut rig, &displays[..1], &dirs.data).is_some());
         assert_eq!(fs::read(file(&dirs.data)).unwrap(), b"[");

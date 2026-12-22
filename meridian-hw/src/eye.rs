@@ -477,6 +477,8 @@ mod tests {
         let (result, rig, plan) = play_on(rig, "left", 0, &[Command::Undo]);
         assert_eq!(result.unwrap(), Ending::Undone);
         assert_eq!(state(&rig, 0), before);
+        let saved = crate::setup::load(&plan.dirs.data).unwrap();
+        assert_eq!(saved[0].displays[&plan.displays[0].key], before);
         clean(&plan);
     }
 

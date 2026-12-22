@@ -1,0 +1,52 @@
+.TH MERIDIAN 1 "December 2026" "Meridian" "User Commands"
+.SH NAME
+meridian \- calibrate and match your displays
+.SH SYNOPSIS
+.B meridian
+.RB [ \-\-demo ]
+.br
+.B meridian \-\-version
+.SH DESCRIPTION
+Meridian measures displays with a colorimeter, sets their brightness and white
+point over DDC/CI, and builds an ICC color profile for each. It can match
+several displays, with a meter or by eye. It is a window for the COSMIC desktop.
+If Meridian is already open, the command brings that window forward.
+.SH OPTIONS
+.TP
+.B \-\-demo
+Use two simulated displays and a simulated meter. Monitors and saved data are
+not touched; files go to a temporary folder.
+.TP
+.B \-\-version
+Print the version and exit.
+.SH FILES
+.TP
+.I ~/.config/meridian/settings.json
+Your choices.
+.TP
+.I ~/.local/share/meridian/
+Results, measurements and setups.
+.TP
+.I ~/.local/share/icc/
+Color profiles.
+.TP
+.I ~/.local/state/meridian/restore/
+Monitor settings saved while they are being changed.
+.PP
+.BR XDG_CONFIG_HOME ,
+.B XDG_DATA_HOME
+and
+.B XDG_STATE_HOME
+move these.
+.SH REQUIREMENTS
+ArgyllCMS, and for adjusting monitors the i2c\-dev kernel module.
+.SH SEE ALSO
+.BR spotread (1),
+.BR oeminst (1)
+.PP
+The manual:
+.UR https://github.com/prestonbrown/cosmic-ext-meridian/blob/main/docs/MANUAL.md
+.UE
+.SH BUGS
+.UR https://github.com/prestonbrown/cosmic-ext-meridian/issues
+.UE

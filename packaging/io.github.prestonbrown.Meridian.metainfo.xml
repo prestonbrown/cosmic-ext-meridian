@@ -7,18 +7,48 @@
   <summary>Calibrate and match your displays</summary>
   <developer id="io.github.prestonbrown"><name>Preston Brown</name></developer>
   <description>
-    <p>Meridian measures displays with a colorimeter, sets their brightness and white point, and builds a color profile for each.</p>
+    <p>Meridian measures displays with a colorimeter, sets their brightness and white point, and builds a color profile for each. Measuring needs a colorimeter that ArgyllCMS supports; displays can also be matched by eye without one.</p>
     <ul>
       <li>Goals for vivid color, accurate color, photo editing and print matching</li>
       <li>Matches the brightness and white of several displays, with a meter or by eye</li>
       <li>Saves monitor settings under a name, to switch between</li>
       <li>Adjusts the monitor's own settings, and can put them back</li>
     </ul>
+    <p>Brightness and white apply to the whole screen. The color profile applies in apps that use one.</p>
   </description>
   <launchable type="desktop-id">io.github.prestonbrown.Meridian.desktop</launchable>
   <url type="homepage">https://kuiperbelt.dev</url>
   <url type="vcs-browser">https://github.com/prestonbrown/cosmic-ext-meridian</url>
   <url type="bugtracker">https://github.com/prestonbrown/cosmic-ext-meridian/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/prestonbrown/cosmic-ext-meridian/main/docs/screenshots/home.png</image>
+      <caption>Displays, goals and the state of each display</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/prestonbrown/cosmic-ext-meridian/main/docs/screenshots/review.png</image>
+      <caption>The result of a calibration</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/prestonbrown/cosmic-ext-meridian/main/docs/screenshots/by-eye.jpg</image>
+      <caption>Matching two displays by eye</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/prestonbrown/cosmic-ext-meridian/main/docs/screenshots/meter.png</image>
+      <caption>Placing the meter</caption>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.1.1" date="2026-12-22"/><release version="0.1.0" date="2026-12-19"/></releases>
+  <releases>
+    <release version="0.1.2" date="2026-12-22">
+      <description>
+        <ul>
+          <li>An About Meridian panel with the version and links</li>
+          <li>A user manual and a man page</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.1.1" date="2026-12-22"/>
+    <release version="0.1.0" date="2026-12-19"/>
+  </releases>
 </component>

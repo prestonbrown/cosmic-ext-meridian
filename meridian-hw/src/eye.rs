@@ -12,7 +12,7 @@ use meridian_core::eye::Look;
 
 use crate::session::{Dirs, DisplayPlan, Ending, Rig, SRGB_PRESET, capture, now, restore_leftovers};
 use crate::store::{self, ByEye, Pair};
-use crate::{recovery, session};
+use crate::{recovery, session, setup};
 
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -57,8 +57,10 @@ impl Beside {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// Something the user should know that does not stop the match.
+    Notice(String),
     /// The display, an index into the plan, can be moved, and stands like this.
     Ready {
         display: usize,
@@ -89,6 +91,9 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
     // A snapshot of the display that looks right has the index after the others.
     let all: Vec<DisplayPlan> = plan.displays.iter().chain([&plan.beside]).cloned().collect();
     restore_leftovers(rig, &all, &plan.dirs.recovery)?;
+    if let Some(text) = setup::keep_before(rig, &all, &plan.dirs.data) {
+        let _ = ch.events.send(Event::Notice(text));
+    }
     let mut snapshots = Vec::new();
     let result = moves(plan, rig, ch, &mut snapshots);
     session::finish(result, rig, &all, &snapshots, &plan.dirs.recovery, &ch.cancel)
@@ -361,6 +366,17 @@ mod tests {
         let keys = ["SIM-WIDE", "SIM-STANDARD", "SIM-THIRD"];
         let seen = store::seen_alike(&plan.dirs.data, &keys);
         assert!(seen.len() == 2 && seen.values().all(|p| p.beside_state.brightness == 91));
+        clean(&plan);
+    }
+
+    #[test]
+    fn a_match_first_saves_how_both_displays_were() {
+        let before = [0, 1].map(|i| state(&FakeRig::two_displays(), i));
+        let (_, _, plan) = play("setup-before", 1, &[Command::Set(setting(9, 9, 9)), Command::Keep]);
+        let saved = crate::setup::load(&plan.dirs.data).unwrap();
+        assert_eq!(saved.len(), 1);
+        let keys = [&plan.beside.key, &plan.displays[0].key];
+        assert_eq!(keys.map(|k| saved[0].displays[k]), before);
         clean(&plan);
     }
 

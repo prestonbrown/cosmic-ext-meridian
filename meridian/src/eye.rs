@@ -56,6 +56,8 @@ pub struct Compare {
     covers: [Option<(window::Id, WlOutput)>; 2],
     /// What is happening since the user was done.
     pub ending: Option<&'static str>,
+    /// What the match warns about, shown beside its controls.
+    pub note: Option<String>,
 }
 
 impl Compare {
@@ -75,6 +77,7 @@ impl Compare {
             color: true,
             covers: [None, None],
             ending: None,
+            note: None,
         }
     }
 
@@ -86,7 +89,15 @@ impl Compare {
     /// covered. `output` finds one by connector.
     pub fn follow(&mut self, output: impl Fn(&str) -> Option<WlOutput>) -> Task<Message> {
         let mut tasks = Vec::new();
-        for Event::Ready { display, start, color } in self.job.events() {
+        for event in self.job.events() {
+            let (display, start, color) = match event {
+                Event::Ready { display, start, color } => (display, start, color),
+                Event::Notice(text) => {
+                    eprintln!("[{}] meridian: {text}", meridian_hw::session::now());
+                    self.note = Some(text);
+                    continue;
+                }
+            };
             if self.ending.is_some() {
                 break;
             }
@@ -277,6 +288,7 @@ impl Compare {
             widget::text::title4(format!("Make this look like the {}", self.beside.sized_name())).into(),
             widget::row::with_children(Vec::from(shows)).spacing(8).into(),
         ];
+        card.extend(self.note.as_deref().map(|note| widget::warning(note).into()));
         if self.color {
             let warmth = widget::slider(-REACH..=REACH, now.look.warmth, warmth);
             let green = widget::slider(-REACH..=REACH, now.look.green, green);

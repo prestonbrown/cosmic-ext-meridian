@@ -21,6 +21,7 @@ use meridian_core::matching::{DisplayCapability, shared_target};
 use crate::argyll::{self, ProfileKind};
 use crate::patch::{Desk, Scene};
 use crate::progress::{Later, Pace, Progress, Work};
+use crate::setup;
 use crate::spotread::Ask;
 use crate::store::{Accuracy, Checked, Kind, Pair, Record};
 use crate::tint::{self, Ramps, Tint};
@@ -251,6 +252,11 @@ pub fn run(plan: &Plan, rig: &mut dyn Rig, ch: &Channels) -> Result<Ending> {
     // Before anything is written to a monitor, including putting back an earlier run's settings.
     let ramps = untinted(plan, rig, ch)?;
     restore_leftovers(rig, &plan.displays, &plan.dirs.recovery)?;
+    if plan.kind == Kind::Calibration
+        && let Some(text) = setup::keep_before(rig, &plan.displays, &plan.dirs.data)
+    {
+        ch.events.send(Event::Notice(text)).context("the window closed")?;
+    }
     let work = plan.dirs.data.join(format!("work-{}", std::process::id()));
     let mut snapshots = Vec::new();
     let alike = if plan.matching && plan.as_seen && plan.kind == Kind::Calibration {
@@ -1559,6 +1565,28 @@ mod tests {
             let left = fs::read_dir(&run.dirs.recovery).map_or(0, |d| d.count());
             assert_eq!(left, 0, "{name} left a recovery file");
         }
+    }
+
+    #[test]
+    fn a_calibration_saves_how_the_displays_were_and_a_check_does_not() {
+        let rig = FakeRig::two_displays();
+        let state = |rig: &FakeRig, i: usize| PanelState::read(&mut rig.panel(i).control()).unwrap();
+        let before = [0, 1].map(|i| state(&rig, i));
+        let p = plan(&rig, Goal::Vivid, dirs("setup-before"));
+        let run = play(rig, p.clone(), Command::Keep, None);
+        assert_eq!(*run.result.as_ref().unwrap(), Ending::Kept);
+        let saved = crate::setup::load(&run.dirs.data).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!([0, 1].map(|i| saved[0].displays[&p.displays[i].key]), before);
+        assert_ne!([0, 1].map(|i| state(&run.rig, i)), before);
+        fs::remove_file(run.dirs.data.join("setups.json")).unwrap();
+        let check = Plan {
+            kind: Kind::Check,
+            ..p.clone()
+        };
+        let checked = play(FakeRig::two_displays(), check, Command::Keep, None);
+        assert_eq!(*checked.result.as_ref().unwrap(), Ending::Kept);
+        assert!(crate::setup::load(&checked.dirs.data).unwrap().is_empty());
     }
 
     #[test]

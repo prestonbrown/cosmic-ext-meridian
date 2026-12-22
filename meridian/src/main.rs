@@ -403,9 +403,10 @@ impl App {
             return covered;
         };
         let uncovered = compare.uncover();
+        let note = compare.note.take();
         drop(page);
         self.notice = match result {
-            Ok(Ending::Kept) => None,
+            Ok(Ending::Kept) => note,
             Ok(_) => Some("Your settings are as they were.".into()),
             Err(e) => Some(format!("{e:#}")),
         };

@@ -1,5 +1,7 @@
 //! Drawings: the user's displays as they stand on the desk, and a picture for each goal.
 
+use cosmic::theme;
+use cosmic::widget::button;
 use std::fmt::Write;
 use std::sync::LazyLock;
 
@@ -276,6 +278,31 @@ fn desk_svg(monitors: &[Monitor], together: bool) -> String {
 /// The displays as the desktop arranges them. `together` runs one picture across all of them.
 pub fn desk(monitors: &[Monitor], together: bool) -> Handle {
     Handle::from_memory(desk_svg(monitors, together).into_bytes())
+}
+
+/// A picture card's frame: a ring when `chosen` or under the pointer, and a second one
+/// around it when it has the keyboard, so that shows on the chosen card too.
+pub fn card_style(chosen: bool) -> theme::Button {
+    let frame = move |theme: &cosmic::Theme, focused: bool, ringed: bool| {
+        let cosmic = theme.cosmic();
+        let accent = cosmic.accent.base.into();
+        let mut style = button::Style::new();
+        style.border_radius = cosmic.corner_radii.radius_s.into();
+        style.icon_color = Some(accent);
+        if chosen || focused || ringed {
+            (style.border_width, style.border_color) = (2.0, accent);
+        }
+        if focused {
+            (style.outline_width, style.outline_color) = (1.0, accent);
+        }
+        style
+    };
+    theme::Button::Custom {
+        active: Box::new(move |focused, theme| frame(theme, focused, false)),
+        disabled: Box::new(move |theme| frame(theme, false, false)),
+        hovered: Box::new(move |focused, theme| frame(theme, focused, true)),
+        pressed: Box::new(move |focused, theme| frame(theme, focused, true)),
+    }
 }
 
 /// The same photo, as each goal treats it.

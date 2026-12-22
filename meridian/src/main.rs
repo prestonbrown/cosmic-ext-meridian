@@ -7,6 +7,7 @@ mod cli;
 mod demo;
 mod eye;
 mod job;
+mod keys;
 mod picture;
 mod results;
 mod settings;
@@ -587,7 +588,7 @@ impl cosmic::Application for App {
 
     fn context_drawer(&self) -> ContextDrawer<'_, Message> {
         let about = widget::about(&self.about, |url| Message::OpenLink(url.to_string()));
-        widget::context_drawer(about, Message::About)
+        widget::context_drawer(keys::space_presses(about), Message::About)
     }
 
     fn on_escape(&mut self) -> Task<Message> {
@@ -917,7 +918,7 @@ impl cosmic::Application for App {
 
     fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
         match &self.page {
-            Page::Comparing(compare) => compare.cover(id),
+            Page::Comparing(compare) => keys::space_presses(compare.cover(id)),
             // A cover that is on its way out.
             _ => widget::space::horizontal().into(),
         }
@@ -947,7 +948,7 @@ impl cosmic::Application for App {
             .spacing(12)
             .max_width(720)
             .padding([0, 16, 24, 16]);
-        widget::scrollable(widget::container(page).center_x(Length::Fill)).into()
+        keys::space_presses(widget::scrollable(widget::container(page).center_x(Length::Fill)))
     }
 }
 

@@ -729,7 +729,14 @@ impl cosmic::Application for App {
                 match command {
                     Command::Keep => self.page = Page::Ending("Installing the profile"),
                     Command::Undo => self.page = Page::Ending("Putting your settings back"),
-                    Command::Continue => {}
+                    // The question about the meter is answered, so its button goes.
+                    Command::Continue => {
+                        if let Page::Running { step, .. } = &mut self.page
+                            && matches!(step, Step::Place { .. } | Step::Zero { .. })
+                        {
+                            *step = Step::Starting;
+                        }
+                    }
                 }
             }
             Message::Output(output, name) => {

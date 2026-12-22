@@ -352,9 +352,10 @@ impl App {
         self.by_hand = false;
         self.working_on = plan.displays.clone();
         self.job = Some(Job::start(plan, self.demo));
+        // The session asks for the meter once it can hear the answer.
         self.page = Page::Running {
             display: 0,
-            step: Step::Place { trouble: None },
+            step: Step::Starting,
             progress: None,
         };
     }

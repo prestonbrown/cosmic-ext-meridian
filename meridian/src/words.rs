@@ -5,7 +5,7 @@ use meridian_core::ddc::{PanelState, is_user_preset};
 use meridian_core::gamut::{self, Triangle};
 use meridian_core::goal::{Goal, Target};
 use meridian_hw::session::{DisplayPlan, SRGB_PRESET, balance};
-use meridian_hw::setup::Setup;
+use meridian_hw::setup::{BEFORE, Setup};
 use meridian_hw::store::{self, ByEye, Kind, Record};
 
 pub const GOALS: [&str; 4] = ["Vivid", "Accurate", "Photo editing", "Print matching"];
@@ -104,7 +104,7 @@ pub fn status(history: &[Record], eye: Option<&ByEye>, is: Standing, now: u64) -
             );
         }
         if let Some(setup) = is.setup {
-            return (true, format!("{calibrated}, now set to “{setup}”"));
+            return (setup != BEFORE, format!("{calibrated}, now set to “{setup}”"));
         }
         if by_eye.is_none() {
             return (
@@ -373,6 +373,12 @@ mod tests {
             let (ok, text) = status(std::slice::from_ref(&calibration), None, is, 60);
             assert_eq!((ok, text.contains("Day")), (good, good), "{text}");
         }
+        let is = Standing {
+            state: Some(&brighter),
+            setup: Some("Before calibration"),
+        };
+        let (ok, text) = status(std::slice::from_ref(&calibration), None, is, 60);
+        assert!(!ok && text.contains("Before calibration"), "{text}");
     }
 
     #[test]

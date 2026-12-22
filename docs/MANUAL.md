@@ -113,8 +113,9 @@ screen does not take the keyboard, so you can keep working on another one. Click
 ### Adjusting a monitor by hand
 
 If Meridian cannot control a monitor, it shows bars for red, green, blue and brightness, with one instruction
-such as "Lower red a little". Use the monitor's buttons until every bar is centered, then press **Continue**,
-or Enter on the colored screen. These settings are yours: Cancel and Undo do not change them back.
+such as "Lower red a little". Write down the monitor's own values first: Cancel, Undo and setups may not be
+able to change them back. Then use the monitor's buttons until every bar is centered, and press **Continue**, or
+Enter on the colored screen.
 
 ## Reading the result
 
@@ -141,13 +142,16 @@ Later, **Results** on a display's line shows its last result again.
 | After **Keep** | Press **Use** on **Before calibration**, or on a setup you saved |
 | The computer or Meridian stopped partway | Open Meridian and press **Put settings back** |
 
-Before the first calibration or match by eye changes a monitor, Meridian saves how the displays are set as a
+Before Meridian first calibrates a display or matches it by eye, it saves how that display is set in a
 [setup](#setups) named **Before calibration**. Press **Use** on it to go back.
 
-- It holds each monitor's current color mode, brightness, contrast and color values.
-- Meridian never replaces it. To have a fresh one saved at the next run, delete it.
-- It holds the displays of the run that saved it.
-- It is not saved if one of those displays cannot be read over DDC/CI. The window says so, and the run goes on.
+- It holds each monitor's color mode, brightness, contrast and color values.
+- A display you calibrate later is added to it. One that is already in it is not saved again.
+- A display that cannot be read over DDC/CI is left out. The window says so and the run goes on. The next run
+  tries again and saves the display as it is then.
+- To save the displays afresh at the next run, delete the setup.
+- If you calibrated with version 0.1.1 or older, it holds those calibrated settings. Older versions did not save
+  the ones before.
 
 A setup only holds the color mode in use when it was saved. If calibration changed the color values of another
 mode (often called User or Custom), those stay. The monitor menu's factory reset clears them.
@@ -198,10 +202,11 @@ A setup is how all displays are set, under a name: for example one for day and o
 
 - **Save**: set the monitors as you like, type a name under **Setups** and press **Save**. An existing name
   shows **Replace**.
-- **Use**: changes every display the setup knows. If one refuses, none is changed.
-- The trash button deletes a setup.
+- **Use**: changes every connected display the setup knows. If one refuses, the others are put back.
+- The trash button deletes a setup at once, without asking.
 
-Displays that cannot be read over DDC/CI are left out.
+Displays that cannot be read over DDC/CI are left out. Identical monitors without a serial number are told apart
+by the port they are on, so keep each on its port.
 
 ## Using the color profile
 
@@ -260,8 +265,8 @@ With several meters plugged in, ArgyllCMS's first one is used. Reports about unt
 | Enter | On the colored screen while adjusting by hand, continues |
 | Enter | In the setup name field, saves |
 
-The brightness slider and the sliders for matching by eye cannot be reached with the keyboard. Space does not
-press the window's own minimize, maximize and close buttons; Enter does.
+Sliders, switches and drop-down lists cannot be reached with the keyboard. Space does not press the window's own
+minimize, maximize and close buttons; Enter does.
 
 ## Command line
 

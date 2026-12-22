@@ -6,7 +6,7 @@ Meridian calibrates displays on the COSMIC™ desktop. It measures each display 
 
 ![Main window](docs/screenshots/home.png)
 
-This is an early version (0.1.0). It has been used with one meter, a Spyder 5, and two Dell monitors.
+This is an early version (0.1.1). It has been used with one meter, a Spyder 5, and two Dell monitors.
 
 ## What you need
 

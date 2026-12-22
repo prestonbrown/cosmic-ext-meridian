@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use meridian_core::adjust::{Meter, MeterError, WhiteConfig, adjust_display, adjust_luminance};
 use meridian_core::argyll::cgats::Sample;
 use meridian_core::argyll::spotread::Zeroing;
@@ -419,6 +421,15 @@ impl Balance {
         }
         "On target".into()
     }
+}
+
+/// What apps list the profile as.
+fn profile_title(display: &str, taken_at: u64, zone: TimeZone) -> String {
+    let when = i64::try_from(taken_at)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())
+        .map(|at| at.to_zoned_datetime(zone).strftime(" %Y-%m-%d %H:%M").to_string());
+    format!("{display} (Meridian{})", when.unwrap_or_default())
 }
 
 /// Linear sRGB of a color, with `white` as equal parts of 1.
@@ -909,7 +920,7 @@ impl Session<'_> {
             Goal::Photo | Goal::Print => ProfileKind::Table,
         };
         let taken_at = now();
-        let title = format!("{} (Meridian {taken_at})", display.name);
+        let title = profile_title(&display.name, taken_at, TimeZone::system());
         let profile = argyll::profile(&dir, &samples, kind, &title, &self.ch.cancel)?;
         let installed = self
             .plan
@@ -1882,6 +1893,15 @@ mod tests {
         assert!(store::history(&run.dirs.data, &keys[0]).is_empty());
         assert_eq!(installed(&run.dirs), 0);
         assert_eq!([0, 1].map(|i| run.rig.panel(i).with(|m| m.state())), before);
+    }
+
+    #[test]
+    fn a_profile_is_described_by_its_display_and_local_date() {
+        let zone = TimeZone::fixed(jiff::tz::offset(-5));
+        assert_eq!(
+            profile_title("DELL U3415W", 1_797_966_300, zone),
+            "DELL U3415W (Meridian 2026-12-22 14:05)"
+        );
     }
 
     #[test]

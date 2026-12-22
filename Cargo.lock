@@ -3445,6 +3445,7 @@ dependencies = [
  "ddc",
  "ddc-i2c",
  "drm",
+ "jiff 1.1.1",
  "meridian-core",
  "rustix 1.1.6",
  "serde",

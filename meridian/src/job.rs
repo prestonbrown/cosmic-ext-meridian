@@ -241,9 +241,9 @@ pub fn left_changed(displays: &[DisplayPlan], dirs: &Dirs) -> Vec<DisplayPlan> {
     displays.iter().filter(changed).cloned().collect()
 }
 
-pub fn recover(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
-    with_monitors(false, || {
-        recover_with(&mut HardwareRig::new(Arc::default()), displays, dirs)
+pub fn recover(displays: &[DisplayPlan], demo: bool, dirs: &Dirs) -> Result<()> {
+    with_monitors(demo, || {
+        recover_with(rig(demo, dirs, &Arc::default()).as_mut(), displays, dirs)
     })
 }
 
@@ -271,7 +271,36 @@ pub fn keep_current(displays: &[DisplayPlan], dirs: &Dirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_core::ddc::{DdcError, Snapshot, Vcp};
+    use meridian_core::ddc::{DdcError, PanelState, Snapshot, Vcp};
+
+    #[test]
+    fn a_demo_recovery_restores_the_simulated_monitors() {
+        let root = std::env::temp_dir().join(format!("meridian-demo-recover-{}", std::process::id()));
+        let dirs = Dirs {
+            data: root.join("data"),
+            profiles: root.join("icc"),
+            recovery: root.join("restore"),
+        };
+        let displays = find_displays(true);
+        let state = || {
+            let mut rig = rig(true, &dirs, &Arc::default());
+            PanelState::read(&mut rig.control(&displays[0]).unwrap().unwrap()).unwrap()
+        };
+        let before = state();
+        {
+            let mut rig = rig(true, &dirs, &Arc::default());
+            let mut control = rig.control(&displays[0]).unwrap().unwrap();
+            Snapshot::capture(&mut control, &mut |s| {
+                recovery::save(&dirs.recovery, &displays[0], s).map_err(|e| DdcError::NotSaved(e.to_string()))
+            })
+            .unwrap();
+            control.set(Vcp::Brightness, 5).unwrap();
+        }
+        assert_ne!(state(), before);
+        recover(&displays, true, &dirs).unwrap();
+        assert_eq!(state(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn one_display_that_cannot_be_restored_does_not_hold_up_the_other() {

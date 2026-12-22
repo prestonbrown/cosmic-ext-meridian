@@ -782,10 +782,10 @@ impl cosmic::Application for App {
             }
             Message::Recover => {
                 self.recovering = true;
-                let (displays, dirs) = (self.left_changed.clone(), self.dirs.clone());
+                let (displays, dirs, demo) = (self.left_changed.clone(), self.dirs.clone(), self.demo);
                 return cosmic::task::future(async move {
                     let done = tokio::task::spawn_blocking(move || match dirs {
-                        Some(dirs) => job::recover(&displays, &dirs).map_err(|e| format!("{e:#}")),
+                        Some(dirs) => job::recover(&displays, demo, &dirs).map_err(|e| format!("{e:#}")),
                         None => Ok(()),
                     });
                     Message::Recovered(done.await.unwrap_or_else(|e| Err(e.to_string())))

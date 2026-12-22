@@ -111,6 +111,8 @@ enum Message {
     Imported(Option<Result<(), String>>),
     OpenFiles(usize),
     Dismiss,
+    /// Closes a warning and stays on the page.
+    CloseWarning,
     /// The window got the keyboard. The monitors may have been changed meanwhile.
     Focused,
     States(States),
@@ -906,6 +908,7 @@ impl cosmic::Application for App {
                     self.change_setups(left);
                 }
             }
+            Message::CloseWarning => self.notice = None,
             Message::Dismiss => {
                 self.notice = None;
                 if self.job.is_none() {
@@ -943,7 +946,7 @@ impl cosmic::Application for App {
             Page::Running { .. } | Page::Results(_) => self.notice.as_deref(),
             _ => None,
         };
-        let notice = notice.map(|n| widget::warning(n).into());
+        let notice = notice.map(|n| widget::warning(n).on_close(Message::CloseWarning).into());
         let page = widget::column::with_children(notice.into_iter().chain([page]))
             .spacing(12)
             .max_width(720)

@@ -68,6 +68,9 @@ fn rig(demo: bool, dirs: &Dirs, cancel: &Arc<AtomicBool>) -> Box<dyn Rig> {
     #[cfg(debug_assertions)]
     {
         fake.real_output = std::env::var("MERIDIAN_DEMO_OUTPUT").ok();
+        if std::env::var_os("MERIDIAN_DEMO_NO_RAMP").is_some() {
+            fake.hide_ramp(0);
+        }
         if std::env::var_os("MERIDIAN_DEMO_ZERO").is_some() {
             fake.zero_tries(2);
         }

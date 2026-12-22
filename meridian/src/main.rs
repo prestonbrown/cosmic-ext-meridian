@@ -184,6 +184,17 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Adds a line to what the window warns about.
+fn add_notice(notice: &mut Option<String>, line: &str) {
+    match notice {
+        Some(said) => {
+            said.push('\n');
+            said.push_str(line);
+        }
+        None => *notice = Some(line.into()),
+    }
+}
+
 fn ask_for_meter() -> Task<Message> {
     cosmic::task::future(async {
         let found = tokio::task::spawn_blocking(spotread::connected_meter).await;
@@ -428,7 +439,10 @@ impl App {
                     };
                 }
                 Event::Step { .. } => {}
-                Event::Notice(text) => eprintln!("[{}] meridian: {text}", meridian_hw::session::now()),
+                Event::Notice(text) => {
+                    eprintln!("[{}] meridian: {text}", meridian_hw::session::now());
+                    add_notice(&mut self.notice, &text);
+                }
                 Event::Review(records) => {
                     let name = |i: usize| self.working_on.get(i).map_or(String::new(), |d| d.name.clone());
                     let shown: Vec<_> = records.into_iter().map(|(i, r)| (name(i), r)).collect();
@@ -685,6 +699,7 @@ impl cosmic::Application for App {
                     && let Some(last) = d.history.last()
                 {
                     let shown = vec![(d.plan.name.clone(), last.clone())];
+                    self.notice = None;
                     self.page = Page::Results(Results::new("Last results", shown, false));
                 }
             }
@@ -911,7 +926,14 @@ impl cosmic::Application for App {
             Page::Comparing(compare) => self.comparing(compare),
             Page::Ending(what) => ending(what),
         };
-        let page = widget::column::with_children(vec![page])
+        // Home places it below the row about an interrupted run.
+        let notice = match &self.page {
+            Page::Running { .. } | Page::Results(_) => self.notice.as_deref(),
+            _ => None,
+        };
+        let notice = notice.map(|n| widget::warning(n).into());
+        let page = widget::column::with_children(notice.into_iter().chain([page]))
+            .spacing(12)
             .max_width(720)
             .padding([0, 16, 24, 16]);
         widget::scrollable(widget::container(page).center_x(Length::Fill)).into()

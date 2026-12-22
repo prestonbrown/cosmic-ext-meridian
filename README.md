@@ -21,6 +21,8 @@ This is an early version (0.1.1). It has been used with one meter, a Spyder 5, a
 3. Hang the meter on the screen when asked. A run with a Spyder 5 takes about 10 minutes per display.
 4. Look at the result, then keep it or undo it.
 
+Turn off Night Light and other color tints first. They change the light the meter sees, so Meridian stops and names the display when it finds one.
+
 | Goal | White | Brightness | Colors |
 |---|---|---|---|
 | Vivid | D65 | 160 cd/m² | Everything the display has |

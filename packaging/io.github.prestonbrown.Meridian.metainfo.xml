@@ -45,6 +45,11 @@
         <ul>
           <li>An About Meridian panel with the version and links</li>
           <li>A user manual and a man page</li>
+          <li>A "Before calibration" setup is saved before the first change, to go back to</li>
+          <li>Warnings during a calibration are shown in the window</li>
+          <li>Space presses the focused button; --help lists the options</li>
+          <li>Color profiles are described with a readable date and time</li>
+          <li>Fixes to the meter question, the demo's recovery and the goal pictures</li>
         </ul>
       </description>
     </release>

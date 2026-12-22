@@ -138,13 +138,18 @@ Later, **Results** on a display's line shows its last result again.
 |---|---|
 | During a run | **Cancel** or Esc |
 | On the result page | **Undo** |
-| After **Keep** | **Use** a setup you saved earlier |
+| After **Keep** | Press **Use** on **Before calibration**, or on a setup you saved |
 | The computer or Meridian stopped partway | Open Meridian and press **Put settings back** |
 
-After **Keep** there is no undo button, so before your first calibration save a [setup](#setups), named for
-example "Before". It holds each monitor's current color mode, brightness, contrast and color values.
+Before the first calibration or match by eye changes a monitor, Meridian saves how the displays are set as a
+[setup](#setups) named **Before calibration**. Press **Use** on it to go back.
 
-A setup only holds the color mode in use when you saved it. If calibration changed the color values of another
+- It holds each monitor's current color mode, brightness, contrast and color values.
+- Meridian never replaces it. To have a fresh one saved at the next run, delete it.
+- It holds the displays of the run that saved it.
+- It is not saved if one of those displays cannot be read over DDC/CI. The window says so, and the run goes on.
+
+A setup only holds the color mode in use when it was saved. If calibration changed the color values of another
 mode (often called User or Custom), those stay. The monitor menu's factory reset clears them.
 
 To stop using a profile, pick another one in the app that uses it, or delete the file from `~/.local/share/icc`.
@@ -206,7 +211,7 @@ display's colors, and only apps that use profiles read it.
 In such an app (GIMP, darktable and Krita are examples), open its color management settings and choose the file
 for that display from `~/.local/share/icc`. The files are named `meridian-<display>-<number>.icc`, and the
 highest number is the newest. In the app's list the profile is called after the monitor, followed by
-"(Meridian" and the same number.
+"(Meridian" and the date and time it was made, such as "(Meridian 2026-12-22 14:05)".
 
 COSMIC does not apply profiles to other windows. Meridian does not register profiles with colord.
 
@@ -250,8 +255,13 @@ With several meters plugged in, ArgyllCMS's first one is used. Reports about unt
 | Esc | Stops a run or match and puts the settings back |
 | Esc | On a new result, the same as **Undo** |
 | Esc | Closes the About panel, or leaves the warm-up and result pages |
+| Tab, Shift+Tab | Moves to the next or previous button or field |
+| Space or Enter | Presses the button that has the keyboard |
 | Enter | On the colored screen while adjusting by hand, continues |
 | Enter | In the setup name field, saves |
+
+The brightness slider and the sliders for matching by eye cannot be reached with the keyboard. Space does not
+press the window's own minimize, maximize and close buttons; Enter does.
 
 ## Command line
 
@@ -259,7 +269,10 @@ With several meters plugged in, ArgyllCMS's first one is used. Reports about unt
 |---|---|
 | `meridian` | Opens the window, or brings the open one forward |
 | `meridian --demo` | Uses two simulated displays and a simulated meter |
+| `meridian --help` | Lists these options |
 | `meridian --version` | Prints the version |
+
+Any other option prints an error and exits with status 2.
 
 Close Meridian before starting the demo. The demo needs ArgyllCMS, does not touch your monitors or your saved
 data, and keeps its files in a temporary folder.

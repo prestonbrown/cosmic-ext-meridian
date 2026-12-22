@@ -208,6 +208,10 @@ Named monitor settings for all displays, in `setups.json` beside the history. Us
 connected display it names, or none: settings are saved first and put back on any failure. A gain
 is written only in the preset where the monitor is known to keep it.
 
+Before the first calibration or match by eye changes a monitor, a setup named **Before calibration** is saved,
+when every display of the run can be read and none has that name. It is never replaced. Failing to save it
+warns and does not stop the run.
+
 ### Status
 
 Meridian reads the monitors' settings when it starts, when its window gets the keyboard, and after

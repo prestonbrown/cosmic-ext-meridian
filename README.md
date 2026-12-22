@@ -48,7 +48,8 @@ The release also has `SHA256SUMS`. There is no ready-made Flatpak.
 3. Put the meter on the screen when asked.
 4. Look at the result, then **Keep** or **Undo** it.
 
-To be able to go back after keeping a result, first save a [setup](docs/MANUAL.md#going-back).
+Meridian saves how your displays were before its first change as a setup named **Before calibration**, so you
+can [go back](docs/MANUAL.md#going-back) after keeping a result.
 
 To look around without a meter, close Meridian and run `meridian --demo`. It uses two simulated displays and a
 simulated meter, and keeps its files in a temporary folder.
@@ -58,6 +59,8 @@ simulated meter, and keeps its files in a temporary folder.
 | Key | Does |
 |---|---|
 | Esc | Stops a run or match and puts the settings back; on a new result, the same as Undo |
+| Tab, Shift+Tab | Moves to the next or previous button or field |
+| Space or Enter | Presses the button that has the keyboard |
 | Enter | Confirms on the patch screen when you adjust a monitor by hand; saves a setup's name |
 
 ## Where data is stored

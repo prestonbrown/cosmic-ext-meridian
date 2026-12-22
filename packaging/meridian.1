@@ -5,20 +5,28 @@ meridian \- calibrate and match your displays
 .B meridian
 .RB [ \-\-demo ]
 .br
-.B meridian \-\-version
+.BR "meridian \-\-help" " | " \-\-version
 .SH DESCRIPTION
 Meridian measures displays with a colorimeter, sets their brightness and white
 point over DDC/CI, and builds an ICC color profile for each. It can match
 several displays, with a meter or by eye. It is a window for the COSMIC desktop.
 If Meridian is already open, the command brings that window forward.
+.PP
+Before its first change to a monitor, Meridian saves how the displays are set
+as a setup named "Before calibration".
 .SH OPTIONS
 .TP
 .B \-\-demo
 Use two simulated displays and a simulated meter. Monitors and saved data are
 not touched; files go to a temporary folder.
 .TP
+.B \-\-help
+List the options and exit.
+.TP
 .B \-\-version
 Print the version and exit.
+.SH EXIT STATUS
+2 for an option that is not listed here.
 .SH FILES
 .TP
 .I ~/.config/meridian/settings.json

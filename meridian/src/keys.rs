@@ -8,12 +8,21 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse};
 use cosmic::widget::Id;
 
-/// The Return press that a press of Space stands for.
+/// The Return press that a press of Space stands for. Space held down counts once, so it does
+/// not press whatever the next page puts in the same place.
 fn as_return(event: &Event) -> Option<Event> {
-    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key, modifiers, repeat, ..
+    }) = event
+    else {
         return None;
     };
-    if !matches!(key, Key::Character(c) if c == " ") || modifiers.control() || modifiers.alt() || modifiers.logo() {
+    if *repeat
+        || !matches!(key, Key::Character(c) if c == " ")
+        || modifiers.control()
+        || modifiers.alt()
+        || modifiers.logo()
+    {
         return None;
     }
     let mut pressed = event.clone();
@@ -182,6 +191,11 @@ mod tests {
         let space = Key::Character(" ".into());
         let pressed = as_return(&press(space.clone(), Modifiers::empty())).and_then(pressed_key);
         assert_eq!(pressed, Some(Key::Named(Named::Enter)));
+        let mut held = press(space.clone(), Modifiers::empty());
+        if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut held {
+            *repeat = true;
+        }
+        assert!(as_return(&held).is_none());
         assert!(as_return(&press(space.clone(), Modifiers::CTRL)).is_none());
         assert!(as_return(&press(space, Modifiers::LOGO)).is_none());
         assert!(as_return(&press(Key::Character("a".into()), Modifiers::empty())).is_none());

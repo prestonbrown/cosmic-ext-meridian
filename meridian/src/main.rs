@@ -1,5 +1,6 @@
 //! Meridian's window: pick a goal, press Calibrate, keep or undo the result.
 
+mod about;
 mod art;
 #[cfg(debug_assertions)]
 mod demo;
@@ -18,6 +19,7 @@ use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 use cosmic::dialog::file_chooser;
 use cosmic::iced::event::{self, PlatformSpecific, wayland};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
+use cosmic::widget::ContextDrawer;
 use cosmic::widget::{self, settings as ui};
 use cosmic::{ApplicationExt as _, Element, theme};
 use meridian_core::argyll::spotread::Zeroing;
@@ -34,6 +36,7 @@ use job::Job;
 use results::Results;
 use settings::{PATCH_COUNTS, Settings, WHITES};
 
+const APP_NAME: &str = "Meridian";
 const WARM_UP: Duration = Duration::from_secs(15 * 60);
 
 fn main() -> cosmic::iced::Result {
@@ -70,6 +73,9 @@ enum Message {
     AsSeen(bool),
     Expert,
     Help,
+    /// Opens or closes the About drawer.
+    About,
+    OpenLink(String),
     White(usize),
     Luminance(i32),
     DefaultTarget,
@@ -131,6 +137,7 @@ struct Found {
 
 struct App {
     core: Core,
+    about: cosmic::widget::about::About,
     demo: bool,
     dirs: Option<Dirs>,
     settings: Settings,
@@ -471,7 +478,7 @@ impl cosmic::Application for App {
     }
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
-        core.set_header_title("Meridian".into());
+        core.set_header_title(APP_NAME.into());
         let demo_root = std::env::temp_dir().join(format!("meridian-demo-{}", std::process::id()));
         let (dirs, settings_path) = if flags.demo {
             let dirs = Dirs {
@@ -498,6 +505,7 @@ impl cosmic::Application for App {
         };
         let mut app = App {
             core,
+            about: about::info(),
             demo: flags.demo,
             dirs,
             settings,
@@ -552,7 +560,15 @@ impl cosmic::Application for App {
         None
     }
 
+    fn context_drawer(&self) -> ContextDrawer<'_, Message> {
+        let about = widget::about(&self.about, |url| Message::OpenLink(url.to_string()));
+        widget::context_drawer(about, Message::About)
+    }
+
     fn on_escape(&mut self) -> Task<Message> {
+        if self.core.show_context() {
+            return self.update(Message::About);
+        }
         self.update(Message::Cancel)
     }
 
@@ -619,6 +635,12 @@ impl cosmic::Application for App {
             }
             Message::Expert => self.expert = !self.expert,
             Message::Help => self.help = !self.help,
+            Message::About => self.toggle_show_context(),
+            Message::OpenLink(url) => {
+                if let Err(e) = std::process::Command::new("xdg-open").arg(url).spawn() {
+                    self.notice = Some(format!("The link could not be opened: {e}"));
+                }
+            }
             Message::White(index) => {
                 if let Some((_, white)) = WHITES.get(index) {
                     self.settings.change_target(|t| t.white = *white);
@@ -928,7 +950,7 @@ fn bar<'a>(done: f32) -> Element<'a, Message> {
 
 impl App {
     fn core_title(&mut self, id: cosmic::iced::window::Id) -> Task<Message> {
-        self.set_window_title("Meridian".into(), id)
+        self.set_window_title(APP_NAME.into(), id)
     }
 
     fn choose_by_eye(&self) -> Element<'_, Message> {
@@ -1034,6 +1056,7 @@ impl App {
             page.push(self.target_section());
             page.extend((0..self.displays.len()).map(|i| self.measured_section(i)));
         }
+        page.push(widget::button::text(about::label()).on_press(Message::About).into());
         ui::view_column(page).spacing(theme::spacing().space_m).into()
     }
 

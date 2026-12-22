@@ -48,6 +48,7 @@ impl Script {
             _ if busy => return None,
             "expert" => Message::Expert,
             "help" => Message::Help,
+            "about" => Message::About,
             "match" => Message::Matching(true),
             "separate" => Message::Matching(false),
             "calibrate" => Message::Calibrate(None),

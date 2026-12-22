@@ -2,6 +2,7 @@
 
 mod about;
 mod art;
+mod cli;
 #[cfg(debug_assertions)]
 mod demo;
 mod eye;
@@ -40,12 +41,20 @@ const APP_NAME: &str = "Meridian";
 const WARM_UP: Duration = Duration::from_secs(15 * 60);
 
 fn main() -> cosmic::iced::Result {
-    if std::env::args().any(|a| a == "--version") {
-        println!("meridian {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    let flags = Flags {
-        demo: std::env::args().any(|a| a == "--demo"),
+    let flags = match cli::parse(std::env::args().skip(1)) {
+        Ok(cli::Start::Window { demo }) => Flags { demo },
+        Ok(cli::Start::Help) => {
+            print!("{}", cli::HELP);
+            return Ok(());
+        }
+        Ok(cli::Start::Version) => {
+            println!("meridian {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Err(said) => {
+            eprintln!("{said}");
+            std::process::exit(2);
+        }
     };
     let window = cosmic::app::Settings::default()
         .size(Size::new(660.0, 850.0))

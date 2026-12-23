@@ -52,6 +52,7 @@
         "printf '\\n[source.libcosmic-default]\\ngit = \"https://github.com/pop-os/libcosmic\"\\nreplace-with = \"vendored-sources\"\\n' >> cargo/config",
         "cargo build --locked --release -p meridian",
         "install -Dm755 target/release/meridian /app/bin/meridian",
+        "install -Dm644 LICENSE THIRD-PARTY-LICENSES.md -t /app/share/licenses/io.github.prestonbrown.Meridian",
         "install -Dm644 packaging/io.github.prestonbrown.Meridian.svg -t /app/share/icons/hicolor/scalable/apps",
         "install -Dm644 packaging/io.github.prestonbrown.Meridian.desktop -t /app/share/applications",
         "install -Dm644 packaging/io.github.prestonbrown.Meridian.metainfo.xml -t /app/share/metainfo"

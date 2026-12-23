@@ -106,7 +106,7 @@ def license_files(manifest):
     sources (rusqlite's SQLite is public domain and says so in its own notice)."""
     d = os.path.dirname(manifest)
     nested = []
-    for sub in ("vendor", "third_party", "thirdparty", "deps"):
+    for sub in ("vendor", "third_party", "thirdparty", "deps", "res"):
         for dirpath, dirs, names in os.walk(os.path.join(d, sub)):
             if dirpath[len(d):].count(os.sep) > 4:
                 dirs[:] = []
@@ -116,6 +116,9 @@ def license_files(manifest):
 
 def _own_license_files(d):
     for _ in range(4):
+        # A crate vendored inside this repository must not pick up the program's own LICENSE.
+        if d == ROOT:
+            break
         found = sorted(f for f in os.listdir(d) if LICENSE_FILE.match(f) and os.path.isfile(os.path.join(d, f)))
         if found:
             return [os.path.join(d, f) for f in found]
@@ -123,6 +126,22 @@ def _own_license_files(d):
             break
         d = os.path.dirname(d)
     return []
+
+
+# sctk-adwaita compiles in this font and ships no license file for it. The copyright lines are the
+# font's own; it is under the same Open Font License that libcosmic ships for Open Sans.
+CANTARELL_NOTICE = """Cantarell-Regular.ttf, built into sctk-adwaita for window titles.
+
+Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com),
+Copyright (c) 2010-2011, Jakub Steiner (jimmac@gmail.com).
+"""
+
+
+def cantarell_license(pkgs):
+    libcosmic = next(p for p in pkgs if p["name"] == "libcosmic")
+    path = os.path.join(os.path.dirname(libcosmic["manifest_path"]), "res", "open-sans", "LICENSE")
+    body = open(path, encoding="utf-8").read()
+    return CANTARELL_NOTICE + "\n" + body[body.index("SIL OPEN FONT LICENSE Version 1.1"):].strip()
 
 
 def gpl_only_note(rows):
@@ -146,8 +165,10 @@ def render():
             continue
         files = license_files(p["manifest_path"])
         digests = []
-        for f in files:
-            body = open(f, encoding="utf-8", errors="replace").read().strip()
+        bodies = [open(f, encoding="utf-8", errors="replace").read().strip() for f in files]
+        if p["name"] == "sctk-adwaita":
+            bodies.append(cantarell_license(pkgs))
+        for body in bodies:
             h = hashlib.sha256(body.encode()).hexdigest()[:12]
             texts.setdefault(h, [body, []])[1].append(f"{p['name']} {p['version']}")
             digests.append(h)
@@ -162,6 +183,8 @@ def render():
            "source.\n",
            "Meridian itself is GPL-3.0-or-later. `meridian/assets/README.md` names the sources of the photos.\n",
            *gpl_only_note(rows),
+           "Fonts built into the program: Open Sans and Noto Sans Mono (license texts under `libcosmic`), Cantarell "
+           "(under `sctk-adwaita`) and Iced-Icons (under `iced_graphics`).\n",
            "## Crates\n",
            "| Crate | Version | License | Text |\n|---|---|---|---|"]
     for name, ver, lic, digests in rows:

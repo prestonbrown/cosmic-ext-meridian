@@ -1,5 +1,9 @@
 # Meridian changelog
 
+## 0.1.3 (not released yet)
+
+- The package now includes the licenses of the fonts built into it.
+
 ## 0.1.2 (2026-12-22)
 
 - Before its first change to a monitor, Meridian saves how your displays were as a setup named "Before calibration", so you can go back.

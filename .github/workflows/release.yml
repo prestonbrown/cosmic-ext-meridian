@@ -36,9 +36,14 @@ jobs:
           tools/check-deb.sh dist/*.deb debian:13
           cd dist && sha256sum -- *.deb > SHA256SUMS
 
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{p=($2==v);next} p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '^- ' "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no entry for $GITHUB_REF_NAME"; exit 1; }
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --prerelease \
-            --title "Meridian ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "Meridian ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

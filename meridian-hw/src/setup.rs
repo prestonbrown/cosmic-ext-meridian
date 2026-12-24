@@ -76,6 +76,72 @@ pub fn remove(data: &Path, name: &str) -> io::Result<Vec<Setup>> {
     save(data, all)
 }
 
+/// Setups taken out of the list that can still be put back, each with where it stood, in the
+/// order they were taken out. Kept on disk, so closing the app loses none of them.
+fn removed_file(data: &Path) -> PathBuf {
+    data.join("removed-setups.json")
+}
+
+fn load_removed(data: &Path) -> io::Result<Vec<(usize, Setup)>> {
+    match fs::read(removed_file(data)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn save_removed(data: &Path, removed: &[(usize, Setup)]) -> io::Result<()> {
+    if removed.is_empty() {
+        return forget_removed(data);
+    }
+    fs::create_dir_all(data)?;
+    write_to_disk(&removed_file(data), &serde_json::to_vec_pretty(removed)?)
+}
+
+/// Like [`remove`], keeping the setup for [`put_back_removed`].
+pub fn set_aside(data: &Path, name: &str) -> io::Result<Vec<Setup>> {
+    let mut all = load(data)?;
+    let Some(at) = all.iter().position(|s| s.name == name) else {
+        return Ok(all);
+    };
+    let mut removed = load_removed(data)?;
+    removed.retain(|(_, s)| s.name != name);
+    removed.push((at, all.remove(at)));
+    save_removed(data, &removed)?;
+    save(data, all)
+}
+
+/// The names of the setups that can be put back.
+pub fn removed(data: &Path) -> Vec<String> {
+    let all = load(data).unwrap_or_default();
+    let removed = load_removed(data).unwrap_or_default();
+    let gone = removed
+        .into_iter()
+        .filter(|(_, r)| all.iter().all(|s| s.name != r.name));
+    gone.map(|(_, r)| r.name).collect()
+}
+
+/// Puts every removed setup back where it stood.
+pub fn put_back_removed(data: &Path) -> io::Result<Vec<Setup>> {
+    let mut all = load(data)?;
+    for (at, setup) in load_removed(data)?.into_iter().rev() {
+        if all.iter().all(|s| s.name != setup.name) {
+            all.insert(at.min(all.len()), setup);
+        }
+    }
+    let all = save(data, all)?;
+    forget_removed(data)?;
+    Ok(all)
+}
+
+/// Makes every removal final.
+pub fn forget_removed(data: &Path) -> io::Result<()> {
+    match fs::remove_file(removed_file(data)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn save(data: &Path, all: Vec<Setup>) -> io::Result<Vec<Setup>> {
     fs::create_dir_all(data)?;
     write_to_disk(&file(data), &serde_json::to_vec_pretty(&all)?)?;
@@ -292,6 +358,48 @@ mod tests {
         let elsewhere = Setup::new("Office", States::from([("OTHER".into(), vivid.displays["SIM-WIDE"])]));
         assert!(apply(&elsewhere, &mut rig, &displays, &dirs).is_err());
         clean(&dirs, &displays);
+    }
+
+    #[test]
+    fn removed_setups_come_back_where_they_stood_until_forgotten() {
+        let dirs = dirs("removed");
+        let data = &dirs.data;
+        let setup = |name: &str, brightness| {
+            let state = PanelState {
+                preset: 1,
+                brightness,
+                contrast: 75,
+                gains: [100; 3],
+            };
+            Setup::new(name, States::from([("A".into(), state)]))
+        };
+        let names = || load(data).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        for s in [setup("Day", 90), setup("Desk", 50), setup("Night", 20)] {
+            add(data, s).unwrap();
+        }
+        let before = load(data).unwrap();
+
+        set_aside(data, "Desk").unwrap();
+        set_aside(data, "Day").unwrap();
+        assert_eq!(names(), ["Night"]);
+        assert_eq!(removed(data), ["Desk", "Day"]);
+        assert_eq!(put_back_removed(data).unwrap(), before);
+        assert!(removed(data).is_empty());
+
+        set_aside(data, "Desk").unwrap();
+        forget_removed(data).unwrap();
+        assert_eq!(put_back_removed(data).unwrap().len(), 2, "a forgotten removal stays");
+
+        set_aside(data, "Day").unwrap();
+        add(data, setup("Day", 10)).unwrap();
+        assert!(
+            removed(data).is_empty(),
+            "a new setup of that name replaces the removed one"
+        );
+        put_back_removed(data).unwrap();
+        assert_eq!(names(), ["Night", "Day"]);
+        assert_eq!(load(data).unwrap()[1].displays["A"].brightness, 10);
+        clean(&dirs, &[]);
     }
 
     #[test]

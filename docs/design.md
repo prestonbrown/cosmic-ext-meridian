@@ -174,8 +174,7 @@ window cannot do this: the compositor decides its focus.
 
 Shown after a calibration or a check, and from the Results button on a calibrated display.
 
-- **Side by side**, after matching: whether the whites look the same, and how close the
-  brightness is.
+- **Side by side**, after matching: whether the brightness and the whites match.
 - **Color range.** The colors each display can show are lit in a diagram of what the eye can
   see, with sRGB as a dashed outline and coverage in words.
 - **Per display.** White before and after, brightness, and 16 checked colors as squares: the

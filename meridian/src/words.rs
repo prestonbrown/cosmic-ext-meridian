@@ -196,14 +196,25 @@ pub fn match_words(a: &Record, b: &Record) -> String {
         return "Set to what looked the same to you when you matched them by eye. The readings differ on purpose."
             .into();
     }
-    let apart = a.white_point().delta_uv(b.white_point());
-    let whites = match apart {
-        ..=0.002 => "White looks the same",
-        ..=0.004 => "White looks nearly the same",
-        _ => "White still looks different",
-    };
     let (low, high) = (a.white.y.min(b.white.y), a.white.y.max(b.white.y));
-    format!("{whites}. Brightness is within {:.0}%.", (high / low - 1.0) * 100.0)
+    side_by_side(a.white_point().delta_uv(b.white_point()), (high / low - 1.0) * 100.0)
+}
+
+/// Two matched displays beside each other: the distance between their whites in u'v', and how
+/// much brighter the brighter one is, in percent.
+fn side_by_side(whites_apart: f64, percent: f64) -> String {
+    let brightness = if percent <= 3.0 {
+        "Brightness matches".to_string()
+    } else {
+        format!("Brightness differs by {percent:.0}%")
+    };
+    let white = match whites_apart {
+        ..=0.002 => "White matches",
+        ..=0.004 => "White nearly matches",
+        ..=0.01 => "White is slightly different",
+        _ => "White is different",
+    };
+    format!("{brightness}. {white}.")
 }
 
 /// Screen colors for a color aimed for and the one measured, seen against the display's own
@@ -448,11 +459,22 @@ mod tests {
         let a = record(0, Kind::Calibration);
         let mut b = a.clone();
         b.white = D65.at_luminance(114.0);
-        assert_eq!(match_words(&a, &b), "White looks the same. Brightness is within 5%.");
+        assert_eq!(match_words(&a, &b), "Brightness differs by 5%. White matches.");
         b.white = Chromaticity { x: 0.3110, y: 0.3418 }.at_luminance(120.0);
-        assert!(match_words(&a, &b).starts_with("White still looks different"));
+        assert!(match_words(&a, &b).starts_with("Brightness matches. White is slightly different"));
         b.as_seen = true;
         assert!(match_words(&a, &b).contains("by eye"));
+    }
+
+    #[test]
+    fn matched_displays_are_compared_without_contradiction() {
+        assert_eq!(side_by_side(0.001, 0.0), "Brightness matches. White matches.");
+        assert_eq!(side_by_side(0.003, 3.0), "Brightness matches. White nearly matches.");
+        assert_eq!(
+            side_by_side(0.008, 1.0),
+            "Brightness matches. White is slightly different."
+        );
+        assert_eq!(side_by_side(0.02, 8.0), "Brightness differs by 8%. White is different.");
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod settings;
 mod words;
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic::app::{Core, Task};
@@ -40,6 +41,28 @@ use settings::{PATCH_COUNTS, Settings, WHITES};
 
 const APP_NAME: &str = "Meridian";
 const WARM_UP: Duration = Duration::from_secs(15 * 60);
+/// How long a deleted setup can be put back.
+const UNDO_TIME: Duration = Duration::from_secs(15);
+/// A standard button that cannot be pressed yet, with its text grayed as well: libcosmic dims
+/// only the background of this kind.
+fn grayed<M>(button: widget::button::TextButton<'_, M>) -> widget::button::TextButton<'_, M> {
+    let style = |theme: &cosmic::Theme| {
+        let mut style = widget::button::Catalog::disabled(theme, &cosmic::theme::Button::Standard);
+        let gray = theme.cosmic().button.on_disabled.into();
+        style.text_color = Some(gray);
+        style.icon_color = Some(gray);
+        style
+    };
+    button.class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, theme| style(theme)),
+        disabled: Box::new(style),
+        hovered: Box::new(move |_, theme| style(theme)),
+        pressed: Box::new(move |_, theme| style(theme)),
+    })
+}
+
+/// Where the keyboard goes when a question is up: the button that deletes nothing.
+static DIALOG_CANCEL: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("dialog-cancel"));
 
 fn main() -> cosmic::iced::Result {
     let flags = match cli::parse(std::env::args().skip(1)) {
@@ -122,9 +145,17 @@ enum Message {
     SetupRead(String, States),
     UseSetup(usize),
     SetupUsed(Result<(), String>),
+    /// Deletes a setup, asking first only for the one that cannot be put back.
     AskRemoveSetup(usize),
     /// The answer to the question about `removing`.
     RemoveSetup(bool),
+    /// Puts back what was deleted.
+    UndoRemove,
+    /// The toast's close button.
+    CloseToast,
+    /// The time to undo the removal with this number is up.
+    RemovalExpired(u32),
+    FocusDialog,
 }
 
 enum Page {
@@ -153,6 +184,10 @@ struct App {
     core: Core,
     /// The setup the user is being asked about before it is deleted.
     removing: Option<String>,
+    /// What the "deleted" toast says, while there is one.
+    undo: Option<String>,
+    /// Which removal the toast belongs to, so an older one's timer is ignored.
+    removal_number: u32,
     about: cosmic::widget::about::About,
     demo: bool,
     dirs: Option<Dirs>,
@@ -338,6 +373,40 @@ impl App {
         }
     }
 
+    fn drop_toast(&mut self) {
+        self.undo = None;
+        self.removal_number += 1;
+    }
+
+    /// Shows what was deleted with a way back, or nothing when nothing can be put back.
+    fn offer_undo(&mut self) -> Task<Message> {
+        self.drop_toast();
+        let gone = self
+            .dirs
+            .as_ref()
+            .map_or_else(Vec::new, |dirs| setup::removed(&dirs.data));
+        let said = match gone.as_slice() {
+            [] => return Task::none(),
+            [name] => format!("Deleted “{name}”"),
+            names => format!("{} setups deleted", names.len()),
+        };
+        self.undo = Some(said);
+        let number = self.removal_number;
+        cosmic::task::future(async move {
+            tokio::time::sleep(UNDO_TIME).await;
+            Message::RemovalExpired(number)
+        })
+    }
+
+    fn forget_removed(&mut self) {
+        self.drop_toast();
+        if let Some(dirs) = &self.dirs
+            && let Err(e) = setup::forget_removed(&dirs.data)
+        {
+            self.notice = Some(format!("Your setups could not be saved: {e}"));
+        }
+    }
+
     /// Asks for the meter when one is plugged in, and again every few seconds until it answers.
     fn follow_meter(&mut self) -> Task<Message> {
         const RETRY: Duration = Duration::from_secs(5);
@@ -464,10 +533,9 @@ impl App {
                 Event::Review(records) => {
                     let name = |i: usize| self.working_on.get(i).map_or(String::new(), |d| d.name.clone());
                     let shown: Vec<_> = records.into_iter().map(|(i, r)| (name(i), r)).collect();
-                    let title = match (self.checking, shown.len()) {
-                        (true, _) => "Check finished",
-                        (false, 1) => "Your display is calibrated",
-                        (false, _) => "Your displays are calibrated",
+                    let title = match self.checking {
+                        true => "Check finished",
+                        false => "Calibration finished",
                     };
                     self.page = Page::Results(Results::new(title, shown, !self.checking));
                 }
@@ -557,6 +625,8 @@ impl cosmic::Application for App {
             seen_alike: false,
             setups: Vec::new(),
             removing: None,
+            undo: None,
+            removal_number: 0,
             setup_name: String::new(),
             switching: false,
             asked_for_meter: None,
@@ -577,7 +647,9 @@ impl cosmic::Application for App {
             None => Task::none(),
         };
         let displays = app.look_for_displays();
-        (app, Task::batch([title, displays]))
+        // Setups deleted just before the app closed can still be put back.
+        let undo = app.offer_undo();
+        (app, Task::batch([title, displays, undo]))
     }
 
     fn dbus_activation(&mut self, _: cosmic::dbus_activation::Message) -> Task<Message> {
@@ -896,6 +968,8 @@ impl cosmic::Application for App {
                     }
                     self.change_setups(added);
                     self.states = states;
+                    // The toast names only what can still be put back.
+                    return self.offer_undo();
                 }
             }
             Message::UseSetup(index) => {
@@ -917,11 +991,42 @@ impl cosmic::Application for App {
                 self.notice = result.err().map(|e| format!("The setup could not be used: {e}"));
                 self.look_for_left_changed();
             }
-            Message::AskRemoveSetup(index) => self.removing = self.setups.get(index).map(|s| s.name.clone()),
+            Message::AskRemoveSetup(index) => {
+                let Some(name) = self.setups.get(index).map(|s| s.name.clone()) else {
+                    return Task::none();
+                };
+                if name == setup::BEFORE {
+                    self.removing = Some(name);
+                    // Once the question is drawn.
+                    return cosmic::task::future(async {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Message::FocusDialog
+                    });
+                }
+                if let Some(dirs) = &self.dirs {
+                    let left = setup::set_aside(&dirs.data, &name);
+                    self.change_setups(left);
+                    return self.offer_undo();
+                }
+            }
+            Message::FocusDialog => return widget::button::focus(DIALOG_CANCEL.clone()),
             Message::RemoveSetup(yes) => {
                 if let (Some(name), true, Some(dirs)) = (self.removing.take(), yes, &self.dirs) {
                     let left = setup::remove(&dirs.data, &name);
                     self.change_setups(left);
+                }
+            }
+            Message::UndoRemove => {
+                self.drop_toast();
+                if let Some(dirs) = &self.dirs {
+                    let all = setup::put_back_removed(&dirs.data);
+                    self.change_setups(all);
+                }
+            }
+            Message::CloseToast => self.forget_removed(),
+            Message::RemovalExpired(number) => {
+                if number == self.removal_number {
+                    self.forget_removed();
                 }
             }
             Message::CloseWarning => self.notice = None,
@@ -937,16 +1042,14 @@ impl cosmic::Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let name = self.removing.as_ref()?;
-        let body = if name == setup::BEFORE {
-            "It holds how your displays were set before Meridian changed them. You cannot get it back."
-        } else {
-            "You cannot get it back. The displays stay as they are."
-        };
+        let cancel = widget::button::standard("Cancel")
+            .id(DIALOG_CANCEL.clone())
+            .on_press(Message::RemoveSetup(false));
         let dialog = widget::dialog()
             .title(format!("Delete “{name}”?"))
-            .body(body)
+            .body("This is how your displays were before Meridian. It cannot be brought back.")
             .primary_action(widget::button::destructive("Delete").on_press(Message::RemoveSetup(true)))
-            .secondary_action(widget::button::standard("Cancel").on_press(Message::RemoveSetup(false)));
+            .secondary_action(cancel);
         Some(keys::space_presses(dialog))
     }
 
@@ -978,11 +1081,26 @@ impl cosmic::Application for App {
             _ => None,
         };
         let notice = notice.map(|n| widget::warning(n).on_close(Message::CloseWarning).into());
+        // The main page keeps its Calibrate row in sight, below what scrolls.
+        let home = matches!(self.page, Page::Home);
         let page = widget::column::with_children(notice.into_iter().chain([page]))
             .spacing(12)
             .max_width(720)
-            .padding([0, 16, 24, 16]);
-        keys::space_presses(widget::scrollable(widget::container(page).center_x(Length::Fill)))
+            .padding([0, 16, if home { 8 } else { 24 }, 16]);
+        let scrolls = widget::scrollable(widget::container(page).center_x(Length::Fill));
+        let content: Element<'_, Message> = if home {
+            let row = widget::container(self.calibrate_row())
+                .max_width(720)
+                .padding([8, 16, 16, 16]);
+            widget::column::with_children(vec![
+                self.under_toast(scrolls.height(Length::Fill).into()),
+                widget::container(row).center_x(Length::Fill).into(),
+            ])
+            .into()
+        } else {
+            scrolls.into()
+        };
+        keys::space_presses(content)
     }
 }
 
@@ -1029,9 +1147,7 @@ impl App {
         run_page(vec![
             self.desk(None, art::Screen::Picture),
             widget::text::title3("Which display looks right to you?").into(),
-            centered_text(
-                "You will adjust the other one until it looks the same. Your eyes are the judge, so no meter is needed.",
-            ),
+            centered_text("You will adjust the other one until it looks the same."),
             widget::column::with_children(choices.collect::<Vec<_>>())
                 .spacing(8)
                 .align_x(Alignment::Center)
@@ -1113,7 +1229,6 @@ impl App {
         if !self.states.is_empty() {
             page.push(self.setups_section());
         }
-        page.push(self.calibrate_row());
         let label = if self.expert {
             "Hide expert details"
         } else {
@@ -1327,15 +1442,54 @@ impl App {
                 .on_submit_maybe(ready.then_some(|_| Message::SaveSetup))
                 .width(Length::Fixed(150.0))
                 .into(),
-            widget::button::standard(save)
-                .on_press_maybe(ready.then_some(Message::SaveSetup))
-                .into(),
+            if ready {
+                widget::button::standard(save)
+            } else {
+                grayed(widget::button::standard(save))
+            }
+            .on_press_maybe(ready.then_some(Message::SaveSetup))
+            .into(),
         ]);
         let now = ui::item::builder("Save how the displays are set now")
             .description("Brightness and color, to come back to later");
         section
             .add(now.control(controls.spacing(8).align_y(Alignment::Center)))
             .into()
+    }
+
+    /// The "deleted" toast, over the bottom of `content`. Both layers are there with or
+    /// without a toast: a change in their number would scroll the page back to the top.
+    fn under_toast<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let none = widget::Space::new().width(Length::Shrink).height(Length::Shrink);
+        let toast = self
+            .undo
+            .as_deref()
+            .map_or_else(|| none.into(), |said| self.toast(said));
+        cosmic::iced::widget::stack![content, toast].into()
+    }
+
+    fn toast<'a>(&self, said: &'a str) -> Element<'a, Message> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let buttons = widget::row::with_children(vec![
+            widget::button::text("Undo").on_press(Message::UndoRemove).into(),
+            widget::button::icon(widget::icon::from_name("window-close-symbolic"))
+                .on_press(Message::CloseToast)
+                .into(),
+        ])
+        .spacing(spacing.space_xxs)
+        .align_y(Alignment::Center);
+        let card = widget::container(
+            widget::row::with_children(vec![widget::text::body(said).into(), buttons.into()])
+                .spacing(spacing.space_s)
+                .align_y(Alignment::Center),
+        )
+        .padding([spacing.space_xxs, spacing.space_s, spacing.space_xxs, spacing.space_m])
+        .class(cosmic::theme::Container::Tooltip);
+        let toast = widget::container(cosmic::iced::widget::opaque(card))
+            .center_x(Length::Fill)
+            .align_bottom(Length::Fill)
+            .padding(spacing.space_xxs);
+        toast.into()
     }
 
     fn calibrate_row(&self) -> Element<'_, Message> {
@@ -1652,4 +1806,106 @@ fn guide_bars<'a>(b: &Balance) -> Element<'a, Message> {
         .into()
     });
     widget::column::with_children(Vec::from(rows)).spacing(10).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::Application as _;
+    use meridian_core::ddc::PanelState;
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The app on simulated displays, with two setups saved and the one from before.
+    fn app(test: &str) -> (App, Temp) {
+        let root = std::env::temp_dir().join(format!("meridian-app-{}-{test}", std::process::id()));
+        let dirs = Dirs {
+            data: root.join("data"),
+            profiles: root.join("icc"),
+            recovery: root.join("restore"),
+        };
+        let state = PanelState {
+            preset: 1,
+            brightness: 50,
+            contrast: 75,
+            gains: [100; 3],
+        };
+        for name in [setup::BEFORE, "Day", "Night"] {
+            setup::add(&dirs.data, Setup::new(name, States::from([("A".into(), state)]))).unwrap();
+        }
+        let (mut app, _) = App::init(Core::default(), Flags { demo: true });
+        app.dirs = Some(dirs);
+        app.reload_history();
+        (app, Temp(root))
+    }
+
+    fn names(app: &App) -> Vec<&str> {
+        app.setups.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    fn kept(app: &App) -> Vec<String> {
+        setup::removed(&app.dirs.as_ref().unwrap().data)
+    }
+
+    #[test]
+    fn a_setup_is_deleted_at_once_and_undo_brings_back_all_of_them() {
+        let (mut app, _temp) = app("undo");
+        let _ = app.update(Message::AskRemoveSetup(1));
+        let _ = app.update(Message::AskRemoveSetup(1));
+        assert!(app.removing.is_none(), "no question");
+        assert_eq!(app.undo.as_deref(), Some("2 setups deleted"));
+        assert_eq!(names(&app), [setup::BEFORE]);
+
+        let _ = app.update(Message::UndoRemove);
+        assert_eq!(names(&app), [setup::BEFORE, "Day", "Night"]);
+        assert!(kept(&app).is_empty());
+    }
+
+    #[test]
+    fn a_deletion_becomes_final_when_its_own_time_is_up_or_the_toast_is_closed() {
+        let (mut app, _temp) = app("expiry");
+        let _ = app.update(Message::AskRemoveSetup(1));
+        let first = app.removal_number;
+        let _ = app.update(Message::AskRemoveSetup(1));
+        let _ = app.update(Message::RemovalExpired(first));
+        assert_eq!(kept(&app), ["Day", "Night"], "an older toast's timer is ignored");
+        let _ = app.update(Message::RemovalExpired(app.removal_number));
+        assert!(kept(&app).is_empty());
+        assert!(app.undo.is_none());
+
+        let (mut app, _temp) = self::app("closed");
+        let _ = app.update(Message::AskRemoveSetup(1));
+        let _ = app.update(Message::CloseToast);
+        assert!(kept(&app).is_empty());
+    }
+
+    #[test]
+    fn a_deletion_from_before_the_app_closed_is_offered_again() {
+        let (mut app, _temp) = app("reopened");
+        setup::set_aside(&app.dirs.as_ref().unwrap().data, "Day").unwrap();
+        let _ = app.offer_undo();
+        assert_eq!(app.undo.as_deref(), Some("Deleted “Day”"));
+    }
+
+    #[test]
+    fn the_setup_from_before_is_asked_about_and_escape_keeps_it() {
+        let (mut app, _temp) = app("before");
+        let _ = app.update(Message::AskRemoveSetup(0));
+        assert_eq!(app.removing.as_deref(), Some(setup::BEFORE));
+        assert_eq!(names(&app).len(), 3);
+        let _ = app.on_escape();
+        assert!(app.removing.is_none());
+        assert_eq!(names(&app).len(), 3);
+
+        let _ = app.update(Message::AskRemoveSetup(0));
+        let _ = app.update(Message::RemoveSetup(true));
+        assert_eq!(names(&app), ["Day", "Night"]);
+        assert!(kept(&app).is_empty(), "this one is gone for good");
+    }
 }

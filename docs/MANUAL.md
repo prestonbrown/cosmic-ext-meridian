@@ -121,7 +121,7 @@ Enter on the colored screen.
 
 ![The result for two displays](screenshots/review.png)
 
-- **Side by side** (two matched displays): whether the whites look the same and how close the brightness is.
+- **Side by side** (two matched displays): whether the brightness and the whites match.
 - **Color range**: the triangles are what each display can show. The dashed one is sRGB.
 - **White before** and **White after**: the two squares show the tint.
 - **Brightness**: what was measured and what was aimed for.
@@ -203,7 +203,8 @@ A setup is how all displays are set, under a name: for example one for day and o
 - **Save**: set the monitors as you like, type a name under **Setups** and press **Save**. An existing name
   shows **Replace**.
 - **Use**: changes every connected display the setup knows. If one refuses, the others are put back.
-- The trash button deletes a setup after asking. A deleted setup cannot be brought back.
+- The trash button deletes a setup. **Undo** in the message that follows brings it back. Only **Before
+  calibration** asks first, and cannot be brought back.
 
 Displays that cannot be read over DDC/CI are left out. Identical monitors without a serial number are told apart
 by the port they are on, so keep each on its port.

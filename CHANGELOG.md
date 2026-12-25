@@ -3,7 +3,7 @@
 ## 0.1.3 (not released yet)
 
 - The package now includes the licenses of the fonts built into it.
-- The Calibrate button stays in sight at any window size.
+- The Calibrate button and the buttons of Match by eye stay in sight at any window size.
 - A deleted setup can be brought back with Undo. Meridian asks only before deleting "Before calibration".
 - The result of a calibration is told in plainer words.
 

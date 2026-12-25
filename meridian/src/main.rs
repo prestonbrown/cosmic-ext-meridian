@@ -1081,22 +1081,20 @@ impl cosmic::Application for App {
             _ => None,
         };
         let notice = notice.map(|n| widget::warning(n).on_close(Message::CloseWarning).into());
-        // The main page keeps its Calibrate row in sight, below what scrolls.
-        let home = matches!(self.page, Page::Home);
+        let kept = self.kept_row();
         let page = widget::column::with_children(notice.into_iter().chain([page]))
             .spacing(12)
             .max_width(720)
-            .padding([0, 16, if home { 8 } else { 24 }, 16]);
+            .padding([0, 16, if kept.is_some() { 8 } else { 24 }, 16]);
         let scrolls = widget::scrollable(widget::container(page).center_x(Length::Fill));
-        let content: Element<'_, Message> = if home {
-            let row = widget::container(self.calibrate_row())
-                .max_width(720)
-                .padding([8, 16, 16, 16]);
-            widget::column::with_children(vec![
-                self.under_toast(scrolls.height(Length::Fill).into()),
-                widget::container(row).center_x(Length::Fill).into(),
-            ])
-            .into()
+        let content: Element<'_, Message> = if let Some(row) = kept {
+            let mut scrolls: Element<'_, Message> = scrolls.height(Length::Fill).into();
+            // Only the main page deletes anything.
+            if matches!(self.page, Page::Home) {
+                scrolls = self.under_toast(scrolls);
+            }
+            let row = widget::container(row).max_width(720).padding([8, 16, 16, 16]);
+            widget::column::with_children(vec![scrolls, widget::container(row).center_x(Length::Fill).into()]).into()
         } else {
             scrolls.into()
         };
@@ -1152,13 +1150,36 @@ impl App {
                 .spacing(8)
                 .align_x(Alignment::Center)
                 .into(),
-            widget::button::text("Cancel").on_press(Message::Cancel).into(),
         ])
+    }
+
+    /// The row a page keeps in sight below what scrolls, if it has one.
+    fn kept_row(&self) -> Option<Element<'_, Message>> {
+        match &self.page {
+            Page::Home => Some(self.calibrate_row()),
+            Page::ChooseByEye => {
+                let cancel = widget::button::text("Cancel").on_press(Message::Cancel);
+                let row = widget::row::with_children(vec![widget::space::horizontal().into(), cancel.into()]);
+                Some(row.into())
+            }
+            Page::Comparing(compare) if compare.ending.is_none() => compare.buttons(),
+            _ => None,
+        }
     }
 
     fn comparing<'a>(&'a self, compare: &'a Compare) -> Element<'a, Message> {
         if let Some(what) = compare.ending {
             return ending(what);
+        }
+        // With the sliders up, the drawing of the desk would push them out of sight.
+        if compare.is_ready() {
+            let controls = widget::column::with_children(compare.page())
+                .spacing(16)
+                .align_x(Alignment::Center);
+            return widget::container(controls)
+                .center_x(Length::Fill)
+                .padding([8, 0, 0, 0])
+                .into();
         }
         let mut parts = vec![self.desk(None, art::Screen::Picture)];
         parts.extend(compare.page());

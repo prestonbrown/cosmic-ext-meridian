@@ -195,7 +195,9 @@ impl Compare {
     pub fn cover(&self, id: window::Id) -> Element<'_, Message> {
         let (beside, moving) = (self.beside.desk, self.ready.and_then(|(i, _)| self.moving[i].desk));
         let (card, (x, y)) = if self.covers[1].as_ref().is_some_and(|(cover, _)| *cover == id) {
-            (self.controls(), away(moving, beside))
+            let controls = widget::column::with_children([Some(self.controls()), self.buttons()].into_iter().flatten());
+            let controls = controls.spacing(14).width(Length::Fixed(480.0));
+            (Element::from(controls), away(moving, beside))
         } else {
             let this = widget::row::with_children(vec![
                 widget::text::body("This one looks right. Match the other one to it.").into(),
@@ -241,10 +243,11 @@ impl Compare {
         .into()
     }
 
-    pub fn controls(&self) -> Element<'_, Message> {
-        let Some((at, start)) = self.ready else {
+    /// What the match is adjusted with, without the buttons that end the step.
+    fn controls(&self) -> Element<'_, Message> {
+        if !self.is_ready() {
             return widget::text::body("Getting the display ready…").into();
-        };
+        }
         let press = |p: Press| Message::Eye(p);
         let now = self.setting;
         let shows = [(Show::White, "White"), (Show::Gray, "Gray"), (Show::Photo, "Photo")].map(
@@ -270,20 +273,6 @@ impl Compare {
             }))
         };
         let brightness = move |brightness| press(Press::Move(Setting { brightness, ..now }));
-        let mut buttons: Vec<Element<'_, Message>> = vec![
-            widget::button::text("Start over")
-                .on_press_maybe((now != start).then(|| press(Press::Reset)))
-                .into(),
-            widget::space::horizontal().into(),
-            widget::button::standard("Undo").on_press(press(Press::Undo)).into(),
-        ];
-        buttons.push(if at + 1 < self.moving.len() {
-            let next = widget::button::suggested("Next display");
-            next.on_press(press(Press::Next)).into()
-        } else {
-            let keep = widget::button::suggested("They match. Keep");
-            keep.on_press(press(Press::Keep)).into()
-        });
         let mut card: Vec<Element<'_, Message>> = vec![
             widget::text::title4(format!("Make this look like the {}", self.beside.sized_name())).into(),
             widget::row::with_children(Vec::from(shows)).spacing(8).into(),
@@ -310,16 +299,34 @@ impl Compare {
             })
             .into(),
         );
-        card.push(
-            widget::row::with_children(buttons)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into(),
-        );
         widget::column::with_children(card)
             .spacing(14)
             .width(Length::Fixed(480.0))
             .into()
+    }
+
+    /// The buttons that start over or end the step, once there is something to end.
+    pub fn buttons(&self) -> Option<Element<'_, Message>> {
+        let (at, start) = self.ready?;
+        let press = |p: Press| Message::Eye(p);
+        let mut buttons: Vec<Element<'_, Message>> = vec![
+            widget::button::text("Start over")
+                .on_press_maybe((self.setting != start).then(|| press(Press::Reset)))
+                .into(),
+            widget::space::horizontal().into(),
+            widget::button::standard("Undo").on_press(press(Press::Undo)).into(),
+        ];
+        buttons.push(if at + 1 < self.moving.len() {
+            let next = widget::button::suggested("Next display");
+            next.on_press(press(Press::Next)).into()
+        } else {
+            let keep = widget::button::suggested("They match. Keep");
+            keep.on_press(press(Press::Keep)).into()
+        });
+        let row = widget::row::with_children(buttons)
+            .spacing(8)
+            .align_y(Alignment::Center);
+        Some(row.into())
     }
 
     /// The same controls in the window, for when the displays cannot be covered.

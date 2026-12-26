@@ -81,7 +81,7 @@ impl PatchScreen {
         let (name, report) = (connector.to_string(), failure.clone());
         let thread = thread::spawn(move || {
             if let Err(e) = window::move_off(APP_ID, &name) {
-                eprintln!("{:?} cannot move the window off {name}: {e:#}", SystemTime::now());
+                say!("{:?} cannot move the window off {name}: {e:#}", SystemTime::now());
             }
             if let Err(e) = run(&name, inbox, keys)
                 && let Ok(mut f) = report.lock()

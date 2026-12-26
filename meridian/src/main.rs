@@ -1,5 +1,10 @@
 //! Meridian's window: pick a goal, press Calibrate, keep or undo the result.
 
+#![cfg_attr(not(test), warn(clippy::print_stderr, clippy::print_stdout))]
+
+#[macro_use]
+#[path = "../../meridian-hw/src/say.rs"]
+mod say;
 mod about;
 mod art;
 mod cli;
@@ -68,15 +73,15 @@ fn main() -> cosmic::iced::Result {
     let flags = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Start::Window { demo }) => Flags { demo },
         Ok(cli::Start::Help) => {
-            print!("{}", cli::HELP);
+            answer!("{}", cli::HELP.trim_end());
             return Ok(());
         }
         Ok(cli::Start::Version) => {
-            println!("meridian {}", env!("CARGO_PKG_VERSION"));
+            answer!("meridian {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Err(said) => {
-            eprintln!("{said}");
+            say!("{said}");
             std::process::exit(2);
         }
     };
@@ -527,7 +532,7 @@ impl App {
                 }
                 Event::Step { .. } => {}
                 Event::Notice(text) => {
-                    eprintln!("[{}] meridian: {text}", meridian_hw::session::now());
+                    say!("[{}] meridian: {text}", meridian_hw::session::now());
                     add_notice(&mut self.notice, &text);
                 }
                 Event::Review(records) => {

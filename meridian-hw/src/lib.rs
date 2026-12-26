@@ -1,6 +1,10 @@
 //! Hardware behind [`meridian_core`]'s traits: monitors over DDC/CI and colorimeters
 //! through Argyll's `spotread`.
 
+#![cfg_attr(not(test), warn(clippy::print_stderr, clippy::print_stdout))]
+
+#[macro_use]
+mod say;
 pub mod argyll;
 pub mod eye;
 pub mod fake;

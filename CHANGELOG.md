@@ -2,6 +2,7 @@
 
 ## 0.1.3 (2026-12-26)
 
+- Keeps running when its log cannot be written.
 - The package now includes the licenses of the fonts built into it.
 - The Calibrate button and the buttons of Match by eye stay in sight at any window size.
 - A deleted setup can be brought back with Undo. Meridian asks only before deleting "Before calibration".

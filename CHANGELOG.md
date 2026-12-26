@@ -1,6 +1,6 @@
 # Meridian changelog
 
-## 0.1.3 (2026-12-26)
+## 0.1.3 (2026-12-25)
 
 - Keeps running when its log cannot be written.
 - The package now includes the licenses of the fonts built into it.
